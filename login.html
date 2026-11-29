@@ -249,7 +249,7 @@ body{
     <label class="label"><i class="fas fa-lock"></i> كلمة المرور</label>
     <div class="input-wrap">
       <div class="icon"><i class="fas fa-lock"></i></div>
-      <input class="inp" id="rPass" type="password" placeholder="8 أحرف على الأقل" autocomplete="new-password" oninput="checkStrength(this.value)">
+      <input class="inp" id="rPass" type="password" minlength="8" placeholder="8 أحرف على الأقل" autocomplete="new-password" oninput="checkStrength(this.value)">
       <button class="eye" onclick="toggleEye('rPass',this)"><i class="fas fa-eye"></i></button>
     </div>
     <div class="strength"><div class="strength-bar" id="sBar"></div></div>
@@ -294,9 +294,12 @@ function clearMsgs(){
 }
 function showMsg(id,txt,type){
   const el=document.getElementById(id);
+  if(!el)return;
   const icons={error:'fa-circle-exclamation',success:'fa-circle-check',info:'fa-clock'};
+  const icon=document.createElement('i');
+  icon.className=`fas ${icons[type]||'fa-info-circle'}`;
   el.className=`msg ${type}`;
-  el.innerHTML=`<i class="fas ${icons[type]||'fa-info-circle'}"></i> ${txt}`;
+  el.replaceChildren(icon,document.createTextNode(` ${String(txt??'')}`));
 }
 function toggleEye(id,btn){
   const inp=document.getElementById(id);
@@ -390,7 +393,7 @@ async function doRegister(){
   const c=document.getElementById('rPassC').value.trim();
   if(!u||!p){showMsg('regMsg','يرجى ملء جميع الحقول','error');return;}
   if(u.length<3){showMsg('regMsg','اسم المستخدم 3 أحرف على الأقل','error');return;}
-  if(p.length<4){showMsg('regMsg','كلمة المرور 4 أحرف على الأقل','error');return;}
+  if(p.length<8){showMsg('regMsg','كلمة المرور يجب أن تكون 8 أحرف على الأقل','error');return;}
   if(p!==c){showMsg('regMsg','كلمتا المرور غير متطابقتين','error');return;}
   const btn=document.getElementById('rBtn');
   btn.classList.add('loading');

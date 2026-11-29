@@ -958,6 +958,9 @@
                 <button class="create-server-btn" style="background:linear-gradient(135deg,#7c3aed,#a855f7);" onclick="document.getElementById('autoServerUpload').click()">
                     <i class="fas fa-cloud-arrow-up"></i> رفع بوت أو موقع تلقائياً
                 </button>
+                <button class="create-server-btn" style="background:linear-gradient(135deg,#0f766e,#0d9488);" type="button" onclick="showPlansModal()">
+                    <i class="fas fa-gem"></i> الخطط والترقية
+                </button>
                 <input type="file" id="autoServerUpload" accept=".py,.js,.mjs,.cjs,.ts,.tsx,.php,.html,.htm,.zip,.tar,.tar.gz,.tgz,.tar.bz2,.tbz2,.tar.xz,.txz" style="display:none" onchange="autoCreateServer(this.files[0])">
             </div>
         </div>
@@ -1104,10 +1107,31 @@
 <script>
     let currentServer = null, polling = null, currentFile = null, confirmAction = null, selectedPlan = null;
 
-    const showToast = (msg, type='info') => { const t = document.getElementById('toast'); t.innerHTML = `<i class="fas ${type==='success'?'fa-check-circle':type==='error'?'fa-exclamation-circle':'fa-info-circle'}"></i> ${msg}`; t.style.display='block'; setTimeout(()=>t.style.display='none',3000); };
+    const showToast = (msg, type='info') => {
+        const t = document.getElementById('toast');
+        if (!t) return;
+        const icon = document.createElement('i');
+        icon.className = `fas ${type==='success'?'fa-check-circle':type==='error'?'fa-exclamation-circle':'fa-info-circle'}`;
+        t.replaceChildren(icon, document.createTextNode(` ${String(msg ?? '')}`));
+        t.style.display = 'block';
+        clearTimeout(showToast._timer);
+        showToast._timer = setTimeout(() => { t.style.display = 'none'; }, 3000);
+    };
     const showConfirm = (msg, cb) => { document.getElementById('confirmMsg').innerText = msg; confirmAction = cb; document.getElementById('confirmModal').classList.add('active'); };
-    const closeConfirm = () => { document.getElementById('confirmModal').classList.remove('active'); confirmAction = null; };
-    document.getElementById('confirmYesBtn').onclick = () => { if(confirmAction) { confirmAction(); } closeConfirm(); };
+    function closeConfirm() {
+        document.getElementById('confirmModal').classList.remove('active');
+        confirmAction = null;
+    }
+    // تُستخدم أيضاً من onclick الموجود مباشرة في HTML.
+    window.closeConfirm = closeConfirm;
+    document.getElementById('confirmYesBtn').onclick = async () => {
+        const action = confirmAction;
+        closeConfirm();
+        if (typeof action === 'function') {
+            try { await action(); }
+            catch (error) { showToast(error?.message || 'تعذر إكمال العملية', 'error'); }
+        }
+    };
 
     // القائمة الجانبية (هامبرغر)
     const sidebar = document.getElementById('sidebar'), overlay = document.getElementById('sidebarOverlay');
@@ -1131,35 +1155,69 @@
         };
     });
 
-    // الخطط
-    const plans = {
-        free: { name:'🎁 مجاني', storage:512000, ram:256, price:0, max_servers:2, cpu:0.5 },
-        '4gb': { name:'💎 4 جيجا', storage:4096000, ram:1024, price:5, max_servers:5, cpu:1 },
-        '10gb': { name:'💎 10 جيجا', storage:10240000, ram:2048, price:10, max_servers:10, cpu:2 },
-        '40gb': { name:'💎 40 جيجا', storage:40960000, ram:4096, price:25, max_servers:20, cpu:4 }
-    };
-    
-    function showPlansModal() {
+    // الخطط تُحمّل من قاعدة البيانات مباشرة حتى تظهر أي خطة يضيفها الأدمن.
+    async function showPlansModal() {
         const container = document.getElementById('plansList');
-        container.innerHTML = '';
-        for (const [id, p] of Object.entries(plans)) {
-            const card = document.createElement('div');
-            card.className = 'plan-card';
-            card.dataset.planId = id;
-            card.innerHTML = `<div style="font-weight:700;">${p.name}</div><div>💾 ${(p.storage/1024).toFixed(0)} GB</div><div>🧠 ${p.ram} MB</div><div>🖥 ${p.cpu} نواة</div><div>📦 ${p.max_servers} سيرفر</div><div style="color:#2d7aff;">${p.price===0?'مجاني':p.price+'$'}</div>`;
-            card.onclick = () => {
-                document.querySelectorAll('.plan-card').forEach(c => c.classList.remove('selected'));
-                card.classList.add('selected');
-                selectedPlan = { id, ...p };
-                if(selectedPlan.price === 0) upgradeToPlan(selectedPlan.id);
-                else document.getElementById('paymentMethods').style.display = 'block';
-            };
-            container.appendChild(card);
-        }
-        document.getElementById('paymentMethods').style.display = 'none';
+        const paymentMethods = document.getElementById('paymentMethods');
+        container.textContent = 'جاري تحميل الخطط...';
+        paymentMethods.style.display = 'none';
+        selectedPlan = null;
         document.getElementById('plansModal').classList.add('active');
+        try {
+            const response = await fetch('/api/plans', { cache: 'no-store' });
+            const payload = await response.json();
+            if (!response.ok || !payload.success || !payload.plans || typeof payload.plans !== 'object') {
+                throw new Error(payload.message || `تعذر تحميل الخطط (${response.status})`);
+            }
+            container.replaceChildren();
+            for (const [id, rawPlan] of Object.entries(payload.plans)) {
+                const plan = {
+                    name: String(rawPlan.name || id),
+                    storage: Number(rawPlan.storage || 0),
+                    ram: Number(rawPlan.ram || 0),
+                    price: Number(rawPlan.price || 0),
+                    max_servers: Number(rawPlan.max_servers || 0),
+                    cpu: Number(rawPlan.cpu || 0)
+                };
+                if (![plan.storage, plan.ram, plan.price, plan.max_servers, plan.cpu].every(Number.isFinite)) continue;
+                const storageMB = plan.storage / 1024; // storage values are stored in KiB.
+                const storageLabel = storageMB >= 1024
+                    ? `${(storageMB / 1024).toFixed(2)} GB`
+                    : `${storageMB.toFixed(0)} MB`;
+                const card = document.createElement('button');
+                card.type = 'button';
+                card.className = 'plan-card';
+                card.dataset.planId = id;
+                card.setAttribute('aria-pressed', 'false');
+                card.innerHTML = `<div style="font-weight:700;">${escapeHtml(plan.name)}</div><div>💾 ${storageLabel}</div><div>🧠 ${plan.ram} MB RAM</div><div>🖥 ${plan.cpu} نواة</div><div>📦 ${plan.max_servers} سيرفر</div><div style="color:#2d7aff;">${plan.price === 0 ? 'مجاني' : `${plan.price}$`}</div>`;
+                card.addEventListener('click', () => {
+                    document.querySelectorAll('.plan-card').forEach(item => {
+                        item.classList.remove('selected');
+                        item.setAttribute('aria-pressed', 'false');
+                    });
+                    card.classList.add('selected');
+                    card.setAttribute('aria-pressed', 'true');
+                    selectedPlan = { id, ...plan };
+                    if (selectedPlan.price === 0) upgradeToPlan(selectedPlan.id);
+                    else paymentMethods.style.display = 'block';
+                });
+                container.appendChild(card);
+            }
+            if (!container.children.length) container.textContent = 'لا توجد خطط متاحة حالياً.';
+        } catch (error) {
+            container.replaceChildren();
+            const errorBox = document.createElement('div');
+            errorBox.className = 'plan-load-error';
+            errorBox.textContent = error?.message || 'تعذر تحميل الخطط. حاول مرة أخرى.';
+            const retry = document.createElement('button');
+            retry.type = 'button';
+            retry.className = 'glow-btn';
+            retry.textContent = 'إعادة المحاولة';
+            retry.addEventListener('click', showPlansModal);
+            container.append(errorBox, retry);
+        }
     }
-    
+
     function closePlansModal() { document.getElementById('plansModal').classList.remove('active'); selectedPlan=null; }
     
     async function upgradeToPlan(planId) {
@@ -1182,7 +1240,13 @@
         } catch(e) { showToast('خطأ في الاتصال', 'error'); }
     }
     
-    function contactSupport(method) { window.open(`https://t.me/zzmmkj?text=شراء خطة ${selectedPlan.name} بـ ${selectedPlan.price}$ عبر ${method}`, '_blank'); closePlansModal(); }
+    function contactSupport(method) {
+        if (!selectedPlan) return showToast('اختر الخطة أولاً', 'error');
+        const message = `طلب شراء خطة ${selectedPlan.name} بسعر ${selectedPlan.price}$ عبر ${method}`;
+        const target = `https://t.me/zzmmkj?text=${encodeURIComponent(message)}`;
+        window.open(target, '_blank', 'noopener,noreferrer');
+        closePlansModal();
+    }
 
     // ===== دوال إنشاء السيرفر (Bots / Websites) =====
     function showCreateServerModal(type) {
@@ -1283,10 +1347,16 @@
             if(!d.success) window.location.href='/login'; 
             else { 
                 document.getElementById('username').innerText = d.username;
-                if (d.is_admin) document.getElementById('adminPanelBtn').style.display = 'inline-flex'; 
+                if (d.is_admin) {
+                    document.getElementById('adminPanelBtn').style.display = 'inline-flex';
+                    fetchMetrics();
+                    setInterval(fetchMetrics, 8000);
+                } else {
+                    // Global host metrics are admin-only; avoid a permanent 403 for regular users.
+                    const metricCard = document.getElementById('ramUsage')?.closest('.stat-card');
+                    if (metricCard) metricCard.style.display = 'none';
+                }
                 loadServers(); 
-                fetchMetrics(); 
-                setInterval(fetchMetrics, 8000); 
             } 
         } catch(e) { 
             console.error('Init error:', e); 
@@ -1296,12 +1366,13 @@
 
     async function fetchMetrics() {
         try { 
-            const r = await fetch('/api/system/metrics'); 
-            const d = await r.json(); 
-            document.getElementById('ramUsage').innerText = d.memory+'%'; 
-            document.getElementById('ramProgress').style.width = d.memory+'%'; 
-            document.getElementById('cpuStat').innerText = d.cpu+'%'; 
-            document.getElementById('cpuProgress').style.width = d.cpu+'%'; 
+            const r = await fetch('/api/system/metrics');
+            const d = await r.json();
+            if (!r.ok || d.success === false || !Number.isFinite(Number(d.memory)) || !Number.isFinite(Number(d.cpu))) return;
+            document.getElementById('ramUsage').innerText = `${Number(d.memory).toFixed(1)}%`;
+            document.getElementById('ramProgress').style.width = `${Math.max(0, Math.min(100, Number(d.memory)))}%`;
+            // CPU in the detail pane is server-process CPU, updated by fetchStats().
+
         } catch(e) {}
     }
 
@@ -1430,7 +1501,7 @@
         if(action === 'delete') { if(!confirm('حذف الخادم نهائياً؟')) return; }
         showToast(`جاري ${action}...`);
         try {
-            const r = await fetch(`/api/server/action/${folder}/${action}`, { method:'POST' });
+            const r = await fetch(`/api/server/action/${encodeURIComponent(folder)}/${encodeURIComponent(action)}`, { method:'POST' });
             const d = await r.json();
             if(d.success) { 
                 showToast(d.message, 'success'); 
@@ -1482,7 +1553,10 @@
             const ramLimit = currentServer.ram_limit || 256;
             document.getElementById('ramStat').innerText = `${d.mem || 0} MB / ${ramLimit} MB`;
             const ramPercent = (parseFloat(d.mem||0)/ramLimit)*100;
-            document.getElementById('ramDetailProgress').style.width = Math.min(ramPercent,100)+'%';
+            document.getElementById('ramDetailProgress').style.width = Math.max(0, Math.min(ramPercent,100))+'%';
+            const cpuPercent = Number.isFinite(Number(d.cpu)) ? Math.max(0, Math.min(100, Number(d.cpu))) : 0;
+            document.getElementById('cpuStat').innerText = `${cpuPercent.toFixed(1)}%`;
+            document.getElementById('cpuProgress').style.width = `${cpuPercent}%`;
             document.getElementById('uptimeStat').innerText = d.uptime || '0';
         } catch(e) {}
     }
@@ -1491,7 +1565,7 @@
         if(act === 'delete') { confirmDelete(); return; }
         showToast(`جاري ${act}...`);
         try {
-            const r = await fetch(`/api/server/action/${currentServer.folder}/${act}`, { method:'POST' });
+            const r = await fetch(`/api/server/action/${encodeURIComponent(currentServer.folder)}/${encodeURIComponent(act)}`, { method:'POST' });
             const d = await r.json();
             if(d.success) { 
                 showToast(d.message, 'success'); 
@@ -1505,7 +1579,7 @@
 
     function confirmDelete() {
         showConfirm('⚠️ حذف الخادم نهائياً؟ لا يمكن التراجع', async () => {
-            const r = await fetch(`/api/server/action/${currentServer.folder}/delete`, { method:'POST' });
+            const r = await fetch(`/api/server/action/${encodeURIComponent(currentServer.folder)}/delete`, { method:'POST' });
             const d = await r.json();
             if(d.success) { 
                 showToast('🗑️ تم الحذف', 'success'); 
@@ -1664,14 +1738,18 @@
     }
 
     async function uploadFiles(files) {
-        if(!files.length || !currentServer) return;
+        if(!files || !files.length || !currentServer) return;
         const fd = new FormData();
-        for(const f of files) fd.append('files[]', f);
+        for(const file of files) fd.append('files[]', file);
         try {
             const d = await apiJson(`/api/files/upload/${encodeURIComponent(currentServer.folder)}`, {method:'POST', body:fd});
             showToast(d.message || 'تم رفع الملفات', 'success');
             await loadFiles();
         } catch(e) { showToast(e.message || 'فشل رفع الملفات', 'error'); }
+        finally {
+            const picker = document.getElementById('fileUpload');
+            if (picker) picker.value = '';
+        }
     }
 
     function handleDrop(e) { e.preventDefault(); uploadFiles(e.dataTransfer.files); }
@@ -1711,11 +1789,14 @@
         } catch(e) { showToast(e.message || 'فشل فك الضغط', 'error'); }
     }
 
-    async function installPackages() { 
-        showToast('بدء التثبيت...'); 
-        const r = await fetch(`/api/server/install/${currentServer.folder}`, { method:'POST' }); 
-        const d = await r.json(); 
-        showToast(d.message, d.success?'success':'error'); 
+    async function installPackages() {
+        if (!currentServer) return showToast('افتح السيرفر أولاً', 'error');
+        showToast('جاري تجهيز المكتبات...');
+        try {
+            const d = await apiJson(`/api/server/install/${encodeURIComponent(currentServer.folder)}`, {method:'POST'});
+            showToast(d.message || 'اكتمل تجهيز المكتبات', 'success');
+            await fetchStats();
+        } catch (error) { showToast(error.message || 'فشل تثبيت المكتبات', 'error'); }
     }
 
     function closeCreateFileModal(){ document.getElementById('createFileModal').classList.remove('active'); }
@@ -1732,55 +1813,75 @@
         document.getElementById('createFolderModal').classList.add('active'); 
     }
 
-    async function createFolder() { 
-        const name = document.getElementById('newFolderName').value.trim(); 
-        if(!name) return; 
-        const r = await fetch(`/api/files/create/${currentServer.folder}`, { method:'POST', headers:{'Content-Type':'application/json'}, body:JSON.stringify({filename:name, content:''}) });
-        const d = await r.json();
-        if(!d.success){ showToast(d.message || 'فشل إنشاء المجلد', 'error'); return; }
-        closeCreateFolderModal(); loadFiles(); 
+    async function createFolder() {
+        if (!currentServer) return showToast('افتح السيرفر أولاً', 'error');
+        const name = document.getElementById('newFolderName').value.trim();
+        if (!name) return showToast('اكتب اسم المجلد', 'error');
+        try {
+            const d = await apiJson(`/api/files/create/${encodeURIComponent(currentServer.folder)}`, {
+                method:'POST', headers:{'Content-Type':'application/json'},
+                body:JSON.stringify({filename:name, content:'', is_dir:true})
+            });
+            closeCreateFolderModal();
+            showToast(d.message || 'تم إنشاء المجلد', 'success');
+            await loadFiles();
+        } catch (error) { showToast(error.message || 'فشل إنشاء المجلد', 'error'); }
     }
 
-    async function unzipFile(name) { 
-        showToast('جاري فك الضغط...'); 
-        const r = await fetch(`/api/files/unzip/${encodeURIComponent(currentServer.folder)}/${encodeURIComponent(name)}`, { method:'POST' });
-        const d = await r.json().catch(()=>({success:false,message:'فشل فك الضغط'}));
-        showToast(d.message || (d.success ? 'تم فك الضغط' : 'فشل فك الضغط'), d.success ? 'success' : 'error');
-        loadFiles(); 
+    async function createFile() {
+        if (!currentServer) return showToast('افتح السيرفر أولاً', 'error');
+        const name = document.getElementById('newFileName').value.trim();
+        const content = document.getElementById('newFileContent').value;
+        if (!name) return showToast('اكتب اسم الملف', 'error');
+        try {
+            const d = await apiJson(`/api/files/create/${encodeURIComponent(currentServer.folder)}`, {
+                method:'POST', headers:{'Content-Type':'application/json'},
+                body:JSON.stringify({filename:name, content})
+            });
+            closeCreateFileModal();
+            showToast(d.message || 'تم إنشاء الملف', 'success');
+            await loadFiles();
+            await loadStartupFiles();
+        } catch (error) { showToast(error.message || 'فشل إنشاء الملف', 'error'); }
     }
 
-    async function createFile() { 
-        const name = document.getElementById('newFileName').value.trim(); 
-        const content = document.getElementById('newFileContent').value; 
-        if(!name) return; 
-        const r = await fetch(`/api/files/create/${currentServer.folder}`, { method:'POST', headers:{'Content-Type':'application/json'}, body:JSON.stringify({filename:name,content}) });
-        const d = await r.json();
-        if(!d.success){ showToast(d.message || 'فشل إنشاء الملف', 'error'); return; }
-        closeCreateFileModal(); loadFiles(); 
-        loadStartupFiles(); 
+    async function loadStartupFiles() {
+        if (!currentServer) return;
+        const select = document.getElementById('startupFileSelect');
+        if (!select) return;
+        try {
+            const files = await apiJson(`/api/files/list/${encodeURIComponent(currentServer.folder)}`);
+            if (!Array.isArray(files)) throw new Error('صيغة قائمة الملفات غير صحيحة');
+            const type = currentServer.type || 'Python';
+            const extensions = type === 'Node.js'
+                ? ['.js', '.mjs', '.cjs', '.ts', '.tsx', '.json']
+                : type === 'PHP' ? ['.php']
+                : type === 'Static Website' ? ['.html', '.htm']
+                : ['.py'];
+            const startupFiles = files.filter(f => !f.is_dir && extensions.some(ext => String(f.name || '').toLowerCase().endsWith(ext)));
+            select.innerHTML = '<option value="">-- اختر ملف التشغيل --</option>' + startupFiles.map(f => {
+                const value = String(f.name || '');
+                const option = document.createElement('option');
+                option.value = value;
+                option.textContent = value;
+                option.selected = currentServer.startup_file === value;
+                return option.outerHTML;
+            }).join('');
+        } catch (error) { showToast(error.message || 'تعذر تحميل ملفات التشغيل', 'error'); }
     }
 
-    async function loadStartupFiles() { 
-        if(!currentServer) return; 
-        const r = await fetch(`/api/files/list/${currentServer.folder}`); 
-        const files = await r.json(); 
-        const type = currentServer.type || 'Python';
-        // تحديد الامتدادات حسب نوع السيرفر
-        const extensions = type === 'Node.js' ? ['.js', '.mjs', '.cjs', '.ts', '.tsx', '.json'] : type === 'PHP' ? ['.php'] : type === 'Static Website' ? ['.html', '.htm'] : ['.py'];
-        const startupFiles = files.filter(f=> extensions.some(ext => f.name.endsWith(ext)) && !f.is_dir); 
-        const select = document.getElementById('startupFileSelect'); 
-        if(select) select.innerHTML = '<option value="">-- اختر ملف التشغيل --</option>'+startupFiles.map(f=>`<option value="${f.name}" ${currentServer.startup_file===f.name?'selected':''}>${f.name}</option>`).join(''); 
-    }
-
-    async function setStartupFile() { 
-        const filename = document.getElementById('startupFileSelect').value; 
-        if(!filename) return; 
-        await fetch(`/api/server/set-startup/${currentServer.folder}`, { 
-            method:'POST', 
-            headers:{'Content-Type':'application/json'}, 
-            body:JSON.stringify({filename}) 
-        }); 
-        showToast('تم تعيين ملف التشغيل', 'success'); 
+    async function setStartupFile() {
+        if (!currentServer) return showToast('افتح السيرفر أولاً', 'error');
+        const filename = document.getElementById('startupFileSelect')?.value || '';
+        if (!filename) return showToast('اختر ملف التشغيل أولاً', 'error');
+        try {
+            const d = await apiJson(`/api/server/set-startup/${encodeURIComponent(currentServer.folder)}`, {
+                method:'POST', headers:{'Content-Type':'application/json'},
+                body:JSON.stringify({filename})
+            });
+            currentServer.startup_file = filename;
+            showToast(d.message || 'تم تعيين ملف التشغيل', 'success');
+        } catch (error) { showToast(error.message || 'فشل تعيين ملف التشغيل', 'error'); }
     }
 
     // ===== دوال API =====
@@ -1818,12 +1919,12 @@
     }
 
     async function logout() { 
-        await fetch('/api/logout', { method:'POST' }); 
+        try { await fetch('/api/logout', { method:'POST' }); } catch (_) {}
         window.location.href = '/login'; 
     }
 
     function escapeHtml(s) { 
-        return String(s).replace(/[&<>]/g, m=>m==='&'?'&amp;':m==='<'?'&lt;':'&gt;'); 
+        return String(s).replace(/[&<>\"']/g, m => ({'&':'&amp;','<':'&lt;','>':'&gt;','\"':'&quot;',"'":'&#39;'}[m])); 
     }
 
     // ===== بدء التشغيل =====

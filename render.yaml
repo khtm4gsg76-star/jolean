@@ -18,8 +18,6 @@ services:
         value: "true"
       - key: SECRET_KEY
         generateValue: true
-      - key: ADMIN_PASSWORD
-        sync: false
       - key: BOT_TOKEN
         sync: false
       - key: TELEGRAM_WEBHOOK_SECRET

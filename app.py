@@ -75,8 +75,15 @@ app.config['SESSION_COOKIE_SAMESITE'] = 'Lax'
 app.config['SESSION_COOKIE_SECURE'] = os.environ.get('COOKIE_SECURE', 'true' if os.environ.get('RAILWAY_ENVIRONMENT') or os.environ.get('RENDER') else 'false').lower() == 'true'
 
 # ============== بيانات المسؤول ==============
-ADMIN_USERNAME = os.environ.get("ADMIN_USERNAME", "zzmmkj").strip() or "zzmmkj"
-ADMIN_PASSWORD_RAW = os.environ.get("ADMIN_PASSWORD", "").strip()
+ADMIN_USERNAME = "zzmmkj"  # اسم حساب مالك المنصة ثابت حتى لا تغيّره قيمة Railway قديمة بالخطأ
+# بصمة Werkzeug PBKDF2 لكلمة التهيئة التي حددها مالك المشروع.
+# تُطبّق مرة واحدة فقط على قاعدة البيانات الدائمة؛ لا نخزن كلمة المرور
+# كنص صريح، وبعد التهيئة تبقى أي كلمة يغيّرها المالك من اللوحة محفوظة.
+ADMIN_BOOTSTRAP_PASSWORD_HASH = (
+    "pbkdf2:sha256:600000$VewPlKZv8yPtFZf4MYlAFxfj$"
+    "f8a283d81019e8f78d9bd6a32e694acde701757f57f69e1dc015e6d8f326e048"
+)
+ADMIN_PASSWORD_BOOTSTRAP_FLAG = "admin_password_bootstrap_v4_applied"
 
 # ============== إعدادات البوت والإشعارات ==============
 BOT_TOKEN = os.environ.get("BOT_TOKEN", "").strip()
@@ -131,13 +138,9 @@ def get_pending_users_list():
 
 # ============== قاعدة البيانات ==============
 def _new_admin_record():
-    """Create a first admin without shipping a reusable default password."""
-    password = ADMIN_PASSWORD_RAW or secrets.token_urlsafe(18)
-    if not ADMIN_PASSWORD_RAW:
-        print("⚠️ تم إنشاء كلمة مرور مسؤول أولية عشوائية. احفظها من سجل الإقلاع ثم اضبط ADMIN_PASSWORD/غيّرها.")
-        print(f"MAZAGI_INITIAL_ADMIN_PASSWORD={password}")
+    """Create the initial admin using the owner's one-time bootstrap hash."""
     return {
-        "password": generate_password_hash(password),
+        "password": ADMIN_BOOTSTRAP_PASSWORD_HASH,
         "is_admin": True,
         "created_at": str(datetime.now()),
         "max_servers": 999999,
@@ -204,38 +207,56 @@ def load_db():
                 for plan_id, plan_data in default_plans.items():
                     data["plans"].setdefault(plan_id, plan_data)
 
-                # إصلاح حساب الأدمن تلقائياً إذا كانت قاعدة البيانات القديمة لا تحتويه.
-                # عند ضبط ADMIN_PASSWORD صراحةً في متغيرات Railway، تتم مزامنة
-                # كلمة مرور حساب الأدمن الموجود أيضاً، دون المساس بأي مستخدم أو ملف آخر.
+                # تهيئة حساب الأدمن على قاعدة Railway الدائمة مرة واحدة فقط.
+                # نأخذ نسخة احتياطية قبل تغيير أي بيانات دخول، ولا نمس حسابات
+                # المستخدمين أو السيرفرات أو إعداداتهم. بعد وضع العلم الدائم،
+                # لن تُعاد كلمة المرور الأولية عند كل تشغيل أو نشر لاحق.
+                if not isinstance(data.get("users"), dict):
+                    raise RuntimeError("بنية users غير صالحة داخل قاعدة البيانات")
+                settings = data.setdefault("settings", {})
+                if not isinstance(settings, dict):
+                    raise RuntimeError("بنية settings غير صالحة داخل قاعدة البيانات")
+
                 needs_save = False
-                if ADMIN_USERNAME not in data.get("users", {}):
-                    data.setdefault("users", {})[ADMIN_USERNAME] = _new_admin_record()
+                if ADMIN_USERNAME not in data["users"]:
+                    data["users"][ADMIN_USERNAME] = _new_admin_record()
                     needs_save = True
-                else:
-                    admin_record = data["users"][ADMIN_USERNAME]
-                    if not isinstance(admin_record, dict):
-                        raise RuntimeError("سجل حساب المسؤول غير صالح داخل قاعدة البيانات")
+                admin_record = data["users"].get(ADMIN_USERNAME)
+                if not isinstance(admin_record, dict):
+                    raise RuntimeError("سجل حساب المسؤول غير صالح داخل قاعدة البيانات")
 
-                    # ضمان صلاحيات المسؤول وإكمال حالة الحساب عند غيابها.
-                    if not admin_record.get("is_admin"):
-                        admin_record["is_admin"] = True
-                        needs_save = True
-                    if "status" not in admin_record:
-                        admin_record["status"] = "approved"
-                        needs_save = True
+                if not admin_record.get("is_admin"):
+                    admin_record["is_admin"] = True
+                    needs_save = True
+                if admin_record.get("status") != "approved":
+                    admin_record["status"] = "approved"
+                    needs_save = True
 
-                    # ADMIN_PASSWORD يعمل الآن كإعادة تعيين صريحة وآمنة عند بدء التطبيق.
-                    # لا تُطبع كلمة المرور في السجلات، وتُحفظ ببصمة Werkzeug الحديثة.
-                    if ADMIN_PASSWORD_RAW and not _password_matches(
-                        admin_record.get("password"), ADMIN_PASSWORD_RAW
-                    ):
-                        admin_record["password"] = generate_password_hash(ADMIN_PASSWORD_RAW)
-                        needs_save = True
-                        print(
-                            f"✅ تمت مزامنة كلمة مرور المسؤول '{ADMIN_USERNAME}' "
-                            "من متغير ADMIN_PASSWORD وحفظها في قاعدة البيانات الدائمة.",
-                            flush=True,
-                        )
+                if settings.get(ADMIN_PASSWORD_BOOTSTRAP_FLAG) is not True:
+                    # نسخة احتياطية واحدة من القاعدة الحية قبل أول تغيير لكلمة السر.
+                    if os.path.isfile(DB_FILE):
+                        backup_path = os.path.join(DATA_DIR, "backups", "db_before_admin_password_reset_v4.json")
+                        if not os.path.exists(backup_path):
+                            os.makedirs(os.path.dirname(backup_path), exist_ok=True)
+                            # A new versioned backup avoids reusing an older snapshot.
+                            shutil.copy2(DB_FILE, backup_path)
+                            try:
+                                os.chmod(backup_path, 0o600)
+                            except OSError:
+                                pass
+                            # Confirm the backup is readable before changing the live credential.
+                            with open(backup_path, "r", encoding="utf-8") as backup_handle:
+                                json.load(backup_handle)
+                    admin_record["password"] = ADMIN_BOOTSTRAP_PASSWORD_HASH
+                    admin_record["is_admin"] = True
+                    admin_record["status"] = "approved"
+                    settings[ADMIN_PASSWORD_BOOTSTRAP_FLAG] = True
+                    needs_save = True
+                    print(
+                        f"✅ تمت تهيئة كلمة مرور الأدمن '{ADMIN_USERNAME}' مرة واحدة "
+                        "على قاعدة البيانات الدائمة. تم حفظ نسخة احتياطية قبل التغيير.",
+                        flush=True,
+                    )
 
                 if needs_save and not save_db(data):
                     raise RuntimeError(
@@ -259,30 +280,82 @@ def load_db():
             "4gb": {"name": "💎 4 جيجا", "storage": 4096000, "ram": 1024, "cpu": 1, "max_servers": 5, "price": 5},
             "10gb": {"name": "💎 10 جيجا", "storage": 10240000, "ram": 2048, "cpu": 2, "max_servers": 10, "price": 10},
             "40gb": {"name": "💎 40 جيجا", "storage": 40960000, "ram": 4096, "cpu": 4, "max_servers": 20, "price": 25}
-        }
+        },
+        "settings": {ADMIN_PASSWORD_BOOTSTRAP_FLAG: True}
     }
     save_db(default_db)
     return default_db
 
+class DatabasePersistenceError(RuntimeError):
+    """Raised when a mutation cannot be committed to the persistent database."""
+
+
+@app.errorhandler(DatabasePersistenceError)
+def handle_database_persistence_error(error):
+    """Keep API failures machine-readable so frontend actions can show the real cause."""
+    response = jsonify({
+        "success": False,
+        "message": str(error) or "تعذر حفظ البيانات بشكل دائم.",
+        "error_code": "DATABASE_PERSISTENCE_FAILED",
+    })
+    response.status_code = 503
+    response.headers["Cache-Control"] = "no-store"
+    return response
+
+
 def save_db(db_data):
-    """Persist the live database atomically; serialize concurrent writers."""
+    """Persist the live database atomically and never silently report a failed save."""
+    tmp_file = None
     try:
         with _DB_LOCK:
-            os.makedirs(os.path.dirname(DB_FILE), exist_ok=True)
-            tmp_file = DB_FILE + '.tmp'
-            with open(tmp_file, 'w', encoding='utf-8') as f:
-                json.dump(db_data, f, indent=4, ensure_ascii=False)
-                f.flush()
-                os.fsync(f.fileno())
+            parent = os.path.dirname(DB_FILE) or "."
+            os.makedirs(parent, exist_ok=True)
+            fd, tmp_file = tempfile.mkstemp(prefix=".db-write-", suffix=".tmp", dir=parent)
+            with os.fdopen(fd, 'w', encoding='utf-8') as handle:
+                json.dump(db_data, handle, indent=2, ensure_ascii=False)
+                handle.flush()
+                os.fsync(handle.fileno())
             os.replace(tmp_file, DB_FILE)
+            tmp_file = None
             try:
                 os.chmod(DB_FILE, 0o600)
             except OSError:
                 pass
+            # Persist the directory entry where supported (important after sudden restarts).
+            try:
+                dir_fd = os.open(parent, os.O_RDONLY)
+                try:
+                    os.fsync(dir_fd)
+                finally:
+                    os.close(dir_fd)
+            except OSError:
+                pass
         return True
-    except Exception as e:
-        print(f"❌ خطأ في حفظ DB: {e}")
-        return False
+    except Exception as exc:
+        # If a route or worker modified the shared in-memory DB, restore the
+        # last committed snapshot immediately so a later save cannot persist
+        # mutations that were already reported as failed.
+        shared_db = globals().get("db")
+        if shared_db is db_data and os.path.isfile(DB_FILE):
+            try:
+                with _DB_LOCK:
+                    with open(DB_FILE, "r", encoding="utf-8") as committed_file:
+                        committed_data = json.load(committed_file)
+                    if isinstance(committed_data, dict):
+                        db_data.clear()
+                        db_data.update(committed_data)
+            except Exception as rollback_exc:
+                print(f"❌ تعذر استرجاع آخر نسخة محفوظة من DB: {rollback_exc}", flush=True)
+        print(f"❌ فشل حفظ قاعدة البيانات الدائمة: {exc}", flush=True)
+        raise DatabasePersistenceError(
+            "تعذر حفظ البيانات بشكل دائم. لم يتم تأكيد العملية؛ تحقق من صلاحيات ومساحة التخزين."
+        ) from exc
+    finally:
+        if tmp_file:
+            try:
+                os.remove(tmp_file)
+            except OSError:
+                pass
 
 def safe_user_filename(filename):
     """يحافظ على الأسماء العربية/Unicode ويمنع مسارات الهروب."""
@@ -354,6 +427,10 @@ def _user_storage_usage_bytes(username):
     for srv in db.get("servers", {}).values():
         if srv.get("owner") == username:
             total += _tree_size_bytes(srv.get("path", ""))
+    safe_user = safe_user_filename(username)
+    if safe_user:
+        php_user_dir = os.path.join(PHP_DIR, safe_user)
+        total += _tree_size_bytes(php_user_dir)
     return total
 
 
@@ -623,7 +700,28 @@ def safe_extract_archive(archive_path, destination, **kwargs):
     return safe_extract_tar(archive_path, destination, **kwargs)
 
 db = load_db()
+
+
+@app.errorhandler(DatabasePersistenceError)
+def database_persistence_error(_error):
+    """Return a truthful 503 and roll memory back to the last committed DB snapshot."""
+    try:
+        with _DB_LOCK:
+            with open(DB_FILE, "r", encoding="utf-8") as handle:
+                last_committed = json.load(handle)
+            if isinstance(last_committed, dict):
+                db.clear()
+                db.update(last_committed)
+    except Exception as rollback_error:
+        print(f"❌ تعذر إعادة تحميل آخر قاعدة محفوظة: {rollback_error}", flush=True)
+    return jsonify({
+        "success": False,
+        "message": "لم تُحفظ العملية في قاعدة البيانات؛ لم يتم اعتماد التغيير. تحقق من مساحة وصلاحيات التخزين ثم أعد المحاولة."
+    }), 503
+
+
 DEFAULT_SETTINGS = {
+    "site_name": "مزاجي",
     "global_max_servers": 2,
     "max_file_size_mb": 100,
     "registration_status": "open",
@@ -651,43 +749,71 @@ def _safe_server_dir(owner, folder):
     return os.path.join(USERS_DIR, owner, "SERVERS", folder)
 
 def _copy_tree_if_needed(src, dst):
+    """Copy regular files without following symlinks or overwriting existing data."""
     try:
-        if not src or not os.path.exists(src) or os.path.exists(dst):
+        if not src or not os.path.exists(src) or os.path.islink(src):
             return False
-        os.makedirs(os.path.dirname(dst), exist_ok=True)
-        if os.path.isdir(src):
-            shutil.copytree(src, dst, dirs_exist_ok=True)
-        else:
+        if os.path.isfile(src):
+            if os.path.exists(dst):
+                return True
+            os.makedirs(os.path.dirname(dst), exist_ok=True)
             shutil.copy2(src, dst)
-        return True
+            return os.path.isfile(dst)
+        if not os.path.isdir(src):
+            return False
+        os.makedirs(dst, exist_ok=True)
+        copied_or_present = True
+        for root_dir, dirs, files in os.walk(src, followlinks=False):
+            dirs[:] = [name for name in dirs if not os.path.islink(os.path.join(root_dir, name))]
+            relative = os.path.relpath(root_dir, src)
+            target_root = dst if relative == "." else os.path.join(dst, relative)
+            os.makedirs(target_root, exist_ok=True)
+            for name in files:
+                source_file = os.path.join(root_dir, name)
+                if os.path.islink(source_file):
+                    continue
+                target_file = os.path.join(target_root, name)
+                if not os.path.exists(target_file):
+                    os.makedirs(os.path.dirname(target_file), exist_ok=True)
+                    shutil.copy2(source_file, target_file)
+        return copied_or_present and os.path.isdir(dst)
     except Exception as exc:
-        print(f"⚠️ تعذر استرجاع الملفات من {src}: {exc}")
+        print(f"⚠️ تعذر استرجاع الملفات من {src}: {exc}", flush=True)
         return False
 
 def migrate_server_storage():
-    """يربط السيرفرات القديمة بمسار /data بدون حذف أي ملف.
-    إذا كانت الملفات ما زالت في المسار القديم، يتم نسخها إلى التخزين الدائم.
-    """
+    """Migrate old server folders without breaking the saved path on copy failure."""
     changed = False
     for folder, srv in db.get("servers", {}).items():
+        if not isinstance(srv, dict):
+            continue
         owner = srv.get("owner")
         persistent = _safe_server_dir(owner, folder)
         if not persistent:
             continue
-        os.makedirs(os.path.dirname(persistent), exist_ok=True)
         current = srv.get("path") or ""
-        if os.path.abspath(current) != os.path.abspath(persistent):
-            candidates = [current,
-                          os.path.join(BASE_DIR, "USERS", str(owner), "SERVERS", str(folder)),
-                          os.path.join("/app", "USERS", str(owner), "SERVERS", str(folder))]
-            for candidate in candidates:
-                if candidate and os.path.exists(candidate):
-                    _copy_tree_if_needed(candidate, persistent)
-                    break
+        if os.path.abspath(current or ".") == os.path.abspath(persistent):
+            os.makedirs(persistent, exist_ok=True)
+            continue
+
+        candidates = [current,
+                      os.path.join(BASE_DIR, "USERS", str(owner), "SERVERS", str(folder)),
+                      os.path.join("/app", "USERS", str(owner), "SERVERS", str(folder))]
+        source = next((candidate for candidate in candidates
+                       if candidate and os.path.exists(candidate) and not os.path.islink(candidate)), None)
+        if source:
+            if not _copy_tree_if_needed(source, persistent):
+                print(f"⚠️ لم يتم تغيير مسار السيرفر {folder}: فشل نسخ الملفات إلى التخزين الدائم", flush=True)
+                continue
+        else:
+            # A missing legacy folder is safe to recreate only if the stored target
+            # already exists; otherwise keep the old path so data is not hidden.
+            if not os.path.isdir(persistent):
+                print(f"⚠️ مسار السيرفر القديم غير موجود: {current}; لم يتم تعديل سجل المسار", flush=True)
+                continue
+        if os.path.isdir(persistent):
             srv["path"] = persistent
             changed = True
-        else:
-            os.makedirs(persistent, exist_ok=True)
     if changed:
         save_db(db)
 
@@ -897,11 +1023,11 @@ def get_assigned_port():
             sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
             try:
                 sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 0)
-                sock.settimeout(0.1)
-                if sock.connect_ex(('127.0.0.1', port)) == 0:
-                    continue
+                sock.bind(('0.0.0.0', port))
                 _RESERVED_PORTS.add(port)
                 return port
+            except OSError:
+                continue
             finally:
                 sock.close()
         raise RuntimeError("لا توجد منافذ داخلية متاحة حالياً؛ احذف سيرفراً متوقفاً أو وسّع نطاق المنافذ")
@@ -2131,6 +2257,8 @@ def request_entity_too_large(_error):
 def home():
     if 'username' not in session:
         return redirect('/login')
+    if is_admin(session['username']):
+        return redirect('/admin')
     return redirect('/dashboard')
 
 @app.route('/login')
@@ -2143,6 +2271,8 @@ def login_page():
 def dashboard():
     if 'username' not in session:
         return redirect('/login')
+    if is_admin(session['username']):
+        return redirect('/admin')
     return send_from_directory(BASE_DIR, 'index.html')
 
 @app.route('/admin')
@@ -2218,22 +2348,6 @@ _ADMIN_PASSWORD_LOGIN_WINDOW = 15 * 60
 _ADMIN_PASSWORD_LOGIN_MAX_FAILURES = 8
 
 
-def _bundled_admin_password_hash():
-    """Return the bundled admin hash only until the first successful recovery."""
-    try:
-        if db.get("settings", {}).get("admin_password_recovery_used") is True:
-            return None
-        bundled_file = os.path.join(BASE_DIR, "portable_data", "db.json")
-        with open(bundled_file, "r", encoding="utf-8") as handle:
-            bundled = json.load(handle)
-        record = bundled.get("users", {}).get(ADMIN_USERNAME, {})
-        if isinstance(record, dict) and record.get("password"):
-            return record.get("password")
-    except Exception as exc:
-        print(f"⚠️ تعذر قراءة بصمة الاستعادة المرفقة: {exc}", flush=True)
-    return None
-
-
 def _admin_password_rate_limited(client_ip):
     now = time.time()
     with _ADMIN_PASSWORD_LOGIN_LOCK:
@@ -2266,6 +2380,8 @@ def admin_password_login():
     password = data.get("password", "")
     if not isinstance(password, str) or not password:
         return jsonify({"success": False, "message": "أدخل كلمة مرور الأدمن."}), 400
+    if len(password) > 256:
+        return jsonify({"success": False, "message": "كلمة المرور طويلة جداً."}), 400
 
     client_ip = request.remote_addr or "unknown"
     limited, retry_after = _admin_password_rate_limited(client_ip)
@@ -2280,26 +2396,15 @@ def admin_password_login():
         return jsonify({"success": False, "message": "حساب الأدمن غير مهيأ. راجع إعدادات الحساب."}), 503
 
     stored_hash = admin_record.get("password", "")
-    valid_live_password = _password_matches(stored_hash, password)
-    valid_configured_password = bool(
-        ADMIN_PASSWORD_RAW and secrets.compare_digest(ADMIN_PASSWORD_RAW, password)
-    )
-    bundled_hash = _bundled_admin_password_hash()
-    valid_one_time_recovery = bool(bundled_hash and _password_matches(bundled_hash, password))
-
-    if not (valid_live_password or valid_configured_password or valid_one_time_recovery):
+    # لا نقبل كلمة مرور ثابتة من الواجهة أو من نسخة ZIP احتياطية؛
+    # المصادقة تكون حصراً مقابل بصمة الحساب الحية في قاعدة Railway.
+    if not _password_matches(stored_hash, password):
         _record_admin_password_failure(client_ip)
         return jsonify({"success": False, "message": "كلمة مرور الأدمن غير صحيحة."}), 401
 
-    # ثبّت صلاحية الأدمن وكلمة المرور الصحيحة على السجل الحي دون المساس ببقية البيانات.
     admin_record["is_admin"] = True
     admin_record["status"] = "approved"
-    if not valid_live_password:
-        admin_record["password"] = generate_password_hash(password)
     admin_record["last_login"] = str(datetime.now())
-    # خزّن انتهاء الاستعادة الاحتياطية بنفس الحفظ الذري لكلمة المرور.
-    if valid_one_time_recovery and not valid_live_password:
-        db.setdefault("settings", {})["admin_password_recovery_used"] = True
     if not save_db(db):
         return jsonify({"success": False, "message": "تعذر حفظ جلسة الأدمن. تحقق من التخزين الدائم."}), 503
 
@@ -2334,7 +2439,8 @@ def api_login():
         session.permanent = True
         user["last_login"] = str(datetime.now())
         save_db(db)
-        return jsonify({"success": True, "redirect": "/dashboard", "is_admin": bool(user.get("is_admin") or username == ADMIN_USERNAME)})
+        user_is_admin = bool(user.get("is_admin") or username == ADMIN_USERNAME)
+        return jsonify({"success": True, "redirect": "/admin" if user_is_admin else "/dashboard", "is_admin": user_is_admin})
 
     return jsonify({"success": False, "message": "بيانات غير صحيحة"})
 
@@ -2589,11 +2695,14 @@ def admin_settings():
         max_servers = int(data.get("global_max_servers", db["settings"].get("global_max_servers", 2)))
         max_file_size_mb = int(data.get("max_file_size_mb", db["settings"].get("max_file_size_mb", 100)))
         registration_status = str(data.get("registration_status", db["settings"].get("registration_status", "open"))).lower()
+        site_name = str(data.get("site_name", db["settings"].get("site_name", "مزاجي"))).strip()
     except (TypeError, ValueError):
         return jsonify({"success": False, "message": "قيم الإعدادات غير صحيحة"}), 400
-    if not 1 <= max_servers <= 100 or not 10 <= max_file_size_mb <= 500 or registration_status not in ("open", "closed"):
-        return jsonify({"success": False, "message": "الحد الأقصى للسيرفرات 1-100، وحجم الملف 10-500 MB"}), 400
+    if (not 1 <= max_servers <= 100 or not 10 <= max_file_size_mb <= 500
+            or registration_status not in ("open", "closed") or not 2 <= len(site_name) <= 50):
+        return jsonify({"success": False, "message": "اسم المنصة 2-50 حرفاً، وحد السيرفرات 1-100، وحجم الملف 10-500 MB"}), 400
     db.setdefault("settings", {}).update({
+        "site_name": site_name,
         "global_max_servers": max_servers,
         "max_file_size_mb": max_file_size_mb,
         "registration_status": registration_status,
@@ -2754,6 +2863,41 @@ def admin_user_servers(username):
     return jsonify({"success": True, "servers": servers})
 
 
+@app.route('/api/admin/overview')
+def admin_overview():
+    if not _check_admin_access():
+        return jsonify({"success": False, "message": "غير مصرح"}), 403
+    servers = list(db.get("servers", {}).values())
+    total_disk_bytes = sum(_tree_size_bytes(item.get("path", "")) for item in servers)
+    active_count = sum(1 for item in servers if item.get("status") == "Running" and _process_is_alive(item))
+    return jsonify({
+        "success": True,
+        "total_users": len(db.get("users", {})),
+        "total_servers": len(servers),
+        "active_servers": active_count,
+        "disk_used_mb": round(total_disk_bytes / (1024 * 1024), 2),
+        "updated_at": str(datetime.now()),
+    })
+
+
+@app.route('/api/admin/all-servers')
+def admin_all_servers():
+    if not _check_admin_access():
+        return jsonify({"success": False, "message": "غير مصرح"}), 403
+    items = []
+    for folder, item in db.get("servers", {}).items():
+        items.append({
+            "folder": folder,
+            "title": item.get("name", folder),
+            "owner": item.get("owner", ""),
+            "type": item.get("type", "Python"),
+            "status": item.get("status", "Stopped"),
+            "created_at": item.get("created_at", ""),
+            "disk_used": round(_tree_size_bytes(item.get("path", "")) / (1024 * 1024), 2),
+        })
+    return jsonify({"success": True, "servers": items})
+
+
 @app.route('/api/admin/approve', methods=['POST'])
 def admin_approve_alias():
     if not _check_admin_access():
@@ -2884,24 +3028,74 @@ def admin_create_user():
 @app.route('/api/admin/delete-user', methods=['POST'])
 def admin_delete_user():
     if not _check_admin_access():
-        return jsonify({"success": False}), 403
+        return jsonify({"success": False, "message": "غير مصرح"}), 403
     data = request.get_json(silent=True) or {}
-    username = data.get("username", "").strip()
+    username = str(data.get("username", "")).strip()
     if not username or username == ADMIN_USERNAME:
-        return jsonify({"success": False, "message": "لا يمكن حذف هذا المستخدم"})
-    if username in db["users"]:
-        for fid in [fid for fid, srv in db["servers"].items() if srv.get("owner") == username]:
+        return jsonify({"success": False, "message": "لا يمكن حذف هذا المستخدم"}), 400
+    if username not in db.get("users", {}):
+        return jsonify({"success": False, "message": "المستخدم غير موجود"}), 404
+
+    users_root = os.path.realpath(USERS_DIR)
+    user_dir = os.path.realpath(os.path.join(users_root, safe_user_filename(username)))
+    try:
+        if os.path.commonpath([users_root, user_dir]) != users_root or user_dir == users_root:
+            return jsonify({"success": False, "message": "مسار ملفات المستخدم غير صالح"}), 400
+    except ValueError:
+        return jsonify({"success": False, "message": "مسار ملفات المستخدم غير صالح"}), 400
+
+    owned_folders = [fid for fid, srv in db.get("servers", {}).items() if srv.get("owner") == username]
+    restart_after_rollback = [fid for fid in owned_folders
+                              if db.get("servers", {}).get(fid, {}).get("status") == "Running"]
+    for fid in owned_folders:
+        try:
             stop_server_process(fid)
-            if os.path.exists(db["servers"][fid]["path"]):
-                shutil.rmtree(db["servers"][fid]["path"], ignore_errors=True)
-            del db["servers"][fid]
-        user_dir = os.path.join(USERS_DIR, username)
-        if os.path.exists(user_dir):
-            shutil.rmtree(user_dir, ignore_errors=True)
-        del db["users"][username]
+        except Exception as stop_error:
+            print(f"تعذر إيقاف السيرفر {fid} أثناء حذف المستخدم: {stop_error}", flush=True)
+
+    quarantine_dir = None
+    if os.path.exists(user_dir):
+        quarantine_dir = user_dir + ".deleting-" + secrets.token_hex(6)
+        try:
+            os.replace(user_dir, quarantine_dir)
+        except OSError as exc:
+            for fid in restart_after_rollback:
+                try:
+                    queue_server_start(fid, restart=False)
+                except Exception:
+                    pass
+            return jsonify({"success": False, "message": f"تعذر تجهيز ملفات المستخدم للحذف: {exc}"}), 500
+
+    for fid in owned_folders:
+        db.get("servers", {}).pop(fid, None)
+    db.get("users", {}).pop(username, None)
+    try:
         save_db(db)
-        return jsonify({"success": True, "message": f"🗑 تم حذف المستخدم {username}"})
-    return jsonify({"success": False, "message": "المستخدم غير موجود"})
+    except DatabasePersistenceError as exc:
+        # save_db reloads the last committed DB snapshot; restore the quarantined files too.
+        if quarantine_dir and os.path.exists(quarantine_dir):
+            try:
+                os.replace(quarantine_dir, user_dir)
+            except OSError as restore_error:
+                print(f"تعذر استرجاع ملفات المستخدم بعد فشل الحذف: {restore_error}", flush=True)
+        for fid in restart_after_rollback:
+            try:
+                queue_server_start(fid, restart=False)
+            except Exception:
+                pass
+        return jsonify({"success": False, "message": str(exc)}), 503
+
+    cleanup_warning = None
+    if quarantine_dir and os.path.exists(quarantine_dir):
+        try:
+            shutil.rmtree(quarantine_dir)
+        except OSError as exc:
+            cleanup_warning = f"تم حذف الحساب، لكن تعذر تنظيف الملفات المؤقتة: {exc}"
+    return jsonify({
+        "success": True,
+        "message": cleanup_warning or f"🗑 تم حذف المستخدم {username}",
+        "cleanup_warning": cleanup_warning,
+    })
 
 @app.route('/api/admin/update-user', methods=['POST'])
 def admin_update_user():
@@ -3338,17 +3532,32 @@ def add_server():
         "ram_limit": plan["ram"],
         "cpu_limit": plan["cpu"]
     }
-    save_db(db)
+    try:
+        save_db(db)
+    except DatabasePersistenceError as exc:
+        db.get("servers", {}).pop(folder, None)
+        _release_port_reservation(assigned_port)
+        shutil.rmtree(path, ignore_errors=True)
+        return jsonify({"success": False, "message": str(exc)}), 503
     _release_port_reservation(assigned_port)
     return jsonify({"success": True, "message": f"✅ تم إنشاء الخادم {name}"})
 
 @app.route('/api/server/action/<folder>/<action>', methods=['POST'])
 def server_action(folder, action):
     if "username" not in session:
-        return jsonify({"success": False}), 401
-    srv = db["servers"].get(folder)
-    if not srv or srv["owner"] != session["username"]:
-        return jsonify({"success": False, "message": "غير مصرح"})
+        return jsonify({"success": False, "message": "سجّل الدخول أولاً"}), 401
+    srv = db.get("servers", {}).get(folder)
+    if not srv:
+        return jsonify({"success": False, "message": "السيرفر غير موجود"}), 404
+
+    current_username = session["username"]
+    is_owner = srv.get("owner") == current_username
+    # Allow administrators to delete any user's server from the admin panel,
+    # but keep start/stop/restart restricted to the actual owner.
+    admin_delete = action == "delete" and is_admin(current_username)
+    if not is_owner and not admin_delete:
+        return jsonify({"success": False, "message": "غير مصرح لك بتنفيذ هذه العملية"}), 403
+
     if action == "start":
         ok, msg = queue_server_start(folder, restart=False)
         return jsonify({"success": ok, "message": msg}), (202 if ok else 409)
@@ -3359,13 +3568,56 @@ def server_action(folder, action):
         ok, msg = queue_server_start(folder, restart=True)
         return jsonify({"success": ok, "message": msg}), (202 if ok else 409)
     elif action == "delete":
+        # Validate the stored path before touching it. Server folders must remain
+        # under the owning account's SERVERS directory.
+        owner = str(srv.get("owner", ""))
+        owner_root = os.path.realpath(get_user_servers_dir(owner))
+        server_path = os.path.realpath(str(srv.get("path", "")))
+        try:
+            if not server_path or server_path == owner_root or os.path.commonpath([owner_root, server_path]) != owner_root:
+                return jsonify({"success": False, "message": "مسار ملفات السيرفر غير صالح؛ لم يتم حذف أي ملف"}), 400
+        except (OSError, ValueError):
+            return jsonify({"success": False, "message": "تعذر التحقق من مسار ملفات السيرفر"}), 400
+
         stop_server_process(folder)
-        if os.path.exists(srv["path"]):
-            shutil.rmtree(srv["path"], ignore_errors=True)
-        del db["servers"][folder]
-        save_db(db)
-        return jsonify({"success": True, "message": "🗑 تم الحذف"})
-    return jsonify({"success": False})
+        srv = db.get("servers", {}).get(folder)
+        if not srv:
+            return jsonify({"success": True, "message": "السيرفر محذوف بالفعل"})
+
+        quarantine_path = None
+        if os.path.exists(server_path):
+            quarantine_path = server_path + ".deleting-" + secrets.token_hex(5)
+            try:
+                os.replace(server_path, quarantine_path)
+            except OSError as exc:
+                return jsonify({"success": False, "message": f"تعذر تجهيز ملفات السيرفر للحذف: {exc}"}), 500
+
+        removed_record = db["servers"].pop(folder, None)
+        try:
+            save_db(db)
+        except DatabasePersistenceError as exc:
+            # Restore the folder when the database commit fails.
+            if quarantine_path and os.path.exists(quarantine_path):
+                try:
+                    os.replace(quarantine_path, server_path)
+                except OSError as restore_error:
+                    print(f"❌ تعذر استرجاع مجلد السيرفر بعد فشل حذف السجل: {restore_error}", flush=True)
+            if removed_record is not None and folder not in db.get("servers", {}):
+                db["servers"][folder] = removed_record
+            return jsonify({"success": False, "message": str(exc)}), 503
+
+        cleanup_warning = None
+        if quarantine_path and os.path.exists(quarantine_path):
+            try:
+                shutil.rmtree(quarantine_path)
+            except OSError as exc:
+                cleanup_warning = f"تم حذف السجل، لكن تعذر تنظيف مجلد الملفات المؤقت: {exc}"
+        return jsonify({
+            "success": True,
+            "message": "🗑 تم حذف السيرفر بنجاح" if not cleanup_warning else cleanup_warning,
+            "cleanup_warning": cleanup_warning,
+        })
+    return jsonify({"success": False, "message": "إجراء غير معروف"}), 400
 
 @app.route('/api/server/stats/<folder>')
 def get_server_stats(folder):
@@ -3402,11 +3654,15 @@ def get_server_stats(folder):
         except Exception:
             pass
     mem_info = "0 MB"
+    cpu_percent = 0.0
     if srv.get("pid") and status == "Running":
         try:
             process = psutil.Process(int(srv["pid"]))
             family = [process] + process.children(recursive=True)
-            total_rss = sum(item.memory_info().rss for item in family if item.is_running())
+            live_family = [item for item in family if item.is_running()]
+            total_rss = sum(item.memory_info().rss for item in live_family)
+            # psutil reports the delta since the previous sample; the dashboard polls every 4s.
+            cpu_percent = min(100.0, sum(max(0.0, item.cpu_percent(interval=None)) for item in live_family))
             mem_info = f"{total_rss / (1024*1024):.1f} MB"
         except (psutil.NoSuchProcess, psutil.AccessDenied, ValueError, TypeError):
             pass
@@ -3416,6 +3672,7 @@ def get_server_stats(folder):
         "logs": logs,
         "errors": errors,
         "mem": mem_info,
+        "cpu": round(cpu_percent, 1),
         "uptime": uptime_str(srv.get("start_time")) if status == "Running" else "0 ثانية",
         "port": srv.get("port", "--"),
         "ip": get_public_ip(),
@@ -3909,19 +4166,38 @@ def create_file_api(folder):
         return jsonify({"success": False, "message": "اسم أو مسار غير صالح"})
     if os.path.exists(fpath):
         return jsonify({"success": False, "message": "يوجد ملف بهذا الاسم"}), 409
-    allowed, remaining = _check_storage_quota(session["username"], len(str(data.get("content", "")).encode("utf-8")))
-    if not allowed:
-        return jsonify({"success": False, "message": f"مساحة التخزين غير كافية. المتبقي {remaining / (1024*1024):.2f} MB"}), 413
+    is_dir = data.get("is_dir") is True
+    content = str(data.get("content", "")) if not is_dir else ""
+    if not is_dir:
+        allowed, remaining = _check_storage_quota(
+            session["username"], len(content.encode("utf-8"))
+        )
+        if not allowed:
+            return jsonify({"success": False, "message": f"مساحة التخزين غير كافية. المتبقي {remaining / (1024*1024):.2f} MB"}), 413
     try:
         os.makedirs(os.path.dirname(fpath), exist_ok=True)
+        if is_dir:
+            os.makedirs(fpath, exist_ok=False)
+            return jsonify({"success": True, "is_dir": True, "message": f"✅ تم إنشاء المجلد {filename}"})
+
         with open(fpath, 'x', encoding='utf-8') as f:
-            f.write(data.get("content", ""))
-        # كشف تلقائي بعد الإنشاء + حفظ
+            f.write(content)
+        # كشف تلقائي بعد إنشاء الملف + حفظ التغييرات الوصفية.
+        previous_server = dict(srv)
         auto_detect_server_type(srv["path"], srv)
-        save_db(db)
-        return jsonify({"success": True, "message": f"✅ تم إنشاء {filename}"})
+        if not save_db(db):
+            try:
+                os.remove(fpath)
+            except OSError:
+                pass
+            srv.clear()
+            srv.update(previous_server)
+            return jsonify({"success": False, "message": "تعذر حفظ التغييرات في قاعدة البيانات"}), 500
+        return jsonify({"success": True, "is_dir": False, "message": f"✅ تم إنشاء {filename}"})
+    except FileExistsError:
+        return jsonify({"success": False, "message": "يوجد عنصر بهذا الاسم بالفعل"}), 409
     except Exception as e:
-        return jsonify({"success": False, "message": str(e)})
+        return jsonify({"success": False, "message": str(e)}), 500
 
 @app.route('/api/server/set-startup/<folder>', methods=['POST'])
 def set_startup_file(folder):
@@ -3937,8 +4213,14 @@ def set_startup_file(folder):
         return jsonify({"success": False, "message": "اسم غير صالح"})
     if not os.path.isfile(candidate):
         return jsonify({"success": False, "message": "الملف غير موجود"})
+    previous = srv.get("startup_file")
     srv["startup_file"] = filename
-    save_db(db)
+    if not save_db(db):
+        if previous is None:
+            srv.pop("startup_file", None)
+        else:
+            srv["startup_file"] = previous
+        return jsonify({"success": False, "message": "تعذر حفظ ملف التشغيل في قاعدة البيانات"}), 500
     return jsonify({"success": True, "message": f"✅ تم تعيين {filename} كملف التشغيل"})
 
 @app.route('/api/admin/server-files/<folder>')
@@ -4270,12 +4552,38 @@ def _user_php_dir(username):
 
 
 def _run_php_file_for_user(username, file_path, timeout=15):
-    if not shutil.which("php"):
+    php_binary = shutil.which("php")
+    if not php_binary:
         return {"success": False, "message": "PHP غير مثبت في بيئة الاستضافة"}, 503
+    user_dir = _user_php_dir(username)
     try:
-        result = subprocess.run(["php", file_path], cwd=os.path.dirname(file_path),
-                                capture_output=True, text=True, timeout=timeout)
-        return {"success": True, "output": result.stdout, "error": result.stderr, "code": result.returncode}, 200
+        real_dir = os.path.realpath(user_dir)
+        real_file = os.path.realpath(file_path)
+        if os.path.commonpath([real_dir, real_file]) != real_dir or not os.path.isfile(real_file):
+            return {"success": False, "message": "مسار ملف PHP غير صالح"}, 400
+        safe_timeout = max(1, min(int(timeout), 20))
+        env = _build_project_environment(real_dir, owner=username)
+        temp_dir = os.path.realpath(tempfile.gettempdir())
+        open_basedir = os.pathsep.join((real_dir, temp_dir))
+        disabled = "exec,passthru,shell_exec,system,proc_open,popen,pcntl_exec,putenv,dl,ini_alter"
+        command = [
+            php_binary,
+            "-d", f"open_basedir={open_basedir}",
+            "-d", "memory_limit=128M",
+            "-d", f"max_execution_time={safe_timeout}",
+            "-d", "display_errors=1",
+            "-d", "log_errors=0",
+            "-d", f"disable_functions={disabled}",
+            real_file,
+        ]
+        result = subprocess.run(
+            command, cwd=real_dir, env=env,
+            capture_output=True, text=True, timeout=safe_timeout + 2,
+        )
+        return {"success": result.returncode == 0, "output": result.stdout,
+                "error": result.stderr, "code": result.returncode}, 200 if result.returncode == 0 else 400
+    except ValueError:
+        return {"success": False, "message": "مسار ملف PHP خارج مجلد المستخدم"}, 400
     except subprocess.TimeoutExpired:
         return {"success": False, "message": f"انتهت مهلة التنفيذ ({timeout} ثانية)"}, 408
     except Exception as exc:
@@ -4325,16 +4633,34 @@ def upload_php_file():
     file_path = safe_child_path(folder, filename)
     if not file_path:
         return jsonify({"success": False, "message": "اسم ملف غير صالح"}), 400
+    wrapped_content = content
+    if not wrapped_content.strip().startswith('<?php'):
+        wrapped_content = '<?php\n' + wrapped_content
+    if not wrapped_content.strip().endswith('?>'):
+        wrapped_content += '\n?>'
+    allowed, remaining = _check_storage_quota(
+        username, len(wrapped_content.encode("utf-8")), replacing_path=file_path
+    )
+    if not allowed:
+        return jsonify({"success": False, "message": f"تجاوزت مساحة التخزين؛ المتبقي {remaining / (1024*1024):.2f} MB"}), 413
+    temp_path = None
     try:
-        with open(file_path, 'w', encoding='utf-8') as handle:
-            if not content.strip().startswith('<?php'):
-                handle.write('<?php\n')
-            handle.write(content)
-            if not content.strip().endswith('?>'):
-                handle.write('\n?>')
+        fd, temp_path = tempfile.mkstemp(prefix=".php-upload-", suffix=".tmp", dir=folder)
+        with os.fdopen(fd, 'w', encoding='utf-8') as handle:
+            handle.write(wrapped_content)
+            handle.flush()
+            os.fsync(handle.fileno())
+        os.replace(temp_path, file_path)
+        temp_path = None
         return jsonify({"success": True, "message": f"✅ تم حفظ {filename}"})
     except Exception as exc:
         return jsonify({"success": False, "message": str(exc)}), 500
+    finally:
+        if temp_path:
+            try:
+                os.remove(temp_path)
+            except OSError:
+                pass
 
 
 @app.route('/api/php/list', methods=['GET'])
@@ -4429,20 +4755,29 @@ def update_php_file():
     file_path = safe_child_path(folder, filename)
     if not file_path or not os.path.isfile(file_path):
         return jsonify({"success": False, "message": "الملف غير موجود"}), 404
-    temp_path = file_path + ".tmp"
+    allowed, remaining = _check_storage_quota(
+        username, len(content.encode("utf-8")), replacing_path=file_path
+    )
+    if not allowed:
+        return jsonify({"success": False, "message": f"تجاوزت مساحة التخزين؛ المتبقي {remaining / (1024*1024):.2f} MB"}), 413
+    temp_path = None
     try:
-        with open(temp_path, 'w', encoding='utf-8') as handle:
+        fd, temp_path = tempfile.mkstemp(prefix=".php-update-", suffix=".tmp", dir=folder)
+        with os.fdopen(fd, 'w', encoding='utf-8') as handle:
             handle.write(content)
             handle.flush()
             os.fsync(handle.fileno())
         os.replace(temp_path, file_path)
+        temp_path = None
         return jsonify({"success": True, "message": f"✅ تم تحديث {filename}"})
     except OSError as exc:
-        try:
-            os.remove(temp_path)
-        except OSError:
-            pass
         return jsonify({"success": False, "message": str(exc)}), 500
+    finally:
+        if temp_path:
+            try:
+                os.remove(temp_path)
+            except OSError:
+                pass
 
 
 # ============== التشغيل ==============
