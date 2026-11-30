@@ -1853,6 +1853,75 @@ def _build_server_command(srv, port, python_bin=None):
     return [python_bin or sys.executable, "-u", main_path]
 
 
+
+
+def _read_tail_text(path, max_bytes=160_000, max_lines=180):
+    try:
+        with open(path, "rb") as handle:
+            handle.seek(0, os.SEEK_END)
+            size = handle.tell()
+            handle.seek(max(0, size - max_bytes), os.SEEK_SET)
+            raw = handle.read(max_bytes)
+        return "\n".join(raw.decode("utf-8", errors="replace").splitlines()[-max_lines:])
+    except OSError:
+        return ""
+
+def _diagnose_project_failure(srv):
+    root = os.path.realpath(srv.get("path", ""))
+    out_text = _read_tail_text(os.path.join(root, "out.log"))
+    err_text = _read_tail_text(os.path.join(root, "errors.log"))
+    combined = (err_text + "\n" + out_text).strip()
+    lower = combined.lower()
+    result = {"category": "unknown", "title": "سبب التوقف غير محدد من السجلات الحالية",
+              "details": "لم يظهر خطأ معروف في آخر السجلات. افتح out.log وerrors.log وتأكد من ملف التشغيل.",
+              "repairable": False, "suggested_action": "راجع آخر سجلين وتأكد من نقطة التشغيل ومتغيرات البيئة.",
+              "exit_code": srv.get("last_exit_code"), "logs": combined[-18000:]}
+    missing = re.search(r"No module named ['\"]([^'\"]+)['\"]", combined)
+    if missing:
+        module = missing.group(1).split('.')[0]
+        package = PYTHON_PACKAGE_MAP.get(module, module)
+        result.update(category="missing_python_package", title=f"مكتبة Python مفقودة: {module}",
+                      details=f"البرنامج توقف لأن Python لم يجد المكتبة {module}.", repairable=True,
+                      suggested_action=f"إضافة {package} إلى متطلبات المشروع ثم تثبيتها وإعادة التشغيل.", package=package)
+    elif "syntaxerror" in lower or "indentationerror" in lower:
+        result.update(category="python_syntax", title="خطأ في صياغة كود Python",
+                      details="يوجد SyntaxError أو IndentationError. لا يمكن تعديل منطق الكود تلقائياً بأمان دون معرفة السطر المقصود.",
+                      suggested_action="افتح ملف Python ورقم السطر الظاهر في السجل ثم صحح الصياغة.")
+    elif "modulenotfounderror" in lower or "cannot find module" in lower or "err_module_not_found" in lower:
+        result.update(category="missing_dependency", title="اعتماد أو مكتبة غير مثبتة",
+                      details="السجل يشير إلى اعتماد غير موجود. قد يكون اسم الحزمة مختلفاً عن اسم الاستيراد.",
+                      repairable=True, suggested_action="إعادة فحص ملفات المشروع وتثبيت الاعتمادات المكتشفة ثم إعادة التشغيل.")
+    elif "address already in use" in lower or "eaddrinuse" in lower or "port is already allocated" in lower:
+        result.update(category="port_in_use", title="المنفذ مستخدم بالفعل",
+                      details="هناك عملية أخرى تستخدم المنفذ المطلوب.",
+                      suggested_action="إيقاف العملية القديمة أو تخصيص منفذ جديد ثم إعادة التشغيل.")
+    elif "permission denied" in lower or "eacces" in lower:
+        result.update(category="permission", title="صلاحيات الملفات تمنع التشغيل",
+                      details="العملية لا تملك صلاحية قراءة ملف أو تنفيذ أمر أو الكتابة في مسار مطلوب.",
+                      suggested_action="تحقق من صلاحيات الملفات والأوامر المطلوبة؛ لن يغيّر النظام الصلاحيات عشوائياً.")
+    elif "invalid token" in lower or "unauthorized" in lower or "forbidden" in lower or "401" in lower:
+        result.update(category="credentials", title="فشل مصادقة أو مفتاح API",
+                      details="السجل يحتوي رفض مصادقة. قد يكون Token أو API key غير صحيح أو منتهي الصلاحية.",
+                      suggested_action="تحقق من متغيرات البيئة والأسرار الخاصة بالمشروع دون نشرها في السجلات.")
+    elif "npm err!" in lower or "npm error" in lower or "missing script" in lower:
+        result.update(category="node_build", title="مشكلة في تثبيت أو تشغيل مشروع Node.js",
+                      details="سجل npm يشير إلى فشل تثبيت أو أمر تشغيل غير موجود في package.json.",
+                      repairable=True, suggested_action="إعادة فحص package.json وملف القفل ثم تثبيت الاعتمادات. تحقق من scripts.start.")
+    elif "no such file or directory" in lower or "filenotfounderror" in lower:
+        result.update(category="missing_file", title="ملف أو أمر مطلوب غير موجود",
+                      details="البرنامج يحاول فتح ملف أو تشغيل أمر غير موجود في بيئة المشروع.",
+                      suggested_action="تحقق من مسار ملف التشغيل والملفات المطلوبة وأسماءها وحالة الأحرف.")
+    elif "traceback (most recent call last)" in lower:
+        result.update(category="runtime_exception", title="استثناء أثناء تشغيل البرنامج",
+                      details="البرنامج بدأ ثم وقع في استثناء أثناء التنفيذ. راجع آخر سطر من Traceback لمعرفة الملف والسطر والسبب.",
+                      suggested_action="افتح آخر Traceback في errors.log؛ لا يغيّر النظام كود المشروع تلقائياً عند وجود خطأ منطقي.")
+    elif not combined:
+        result.update(category="no_logs", title="لا توجد سجلات كافية لتحديد سبب الفشل",
+                      details="لم يتم العثور على مخرجات في out.log أو errors.log.",
+                      suggested_action="شغّل المشروع مرة واحدة ثم اطلب التشخيص بعد ظهور السجل.")
+    return result
+
+
 def start_server_process(folder):
     with _server_lock(folder):
         srv = db.get("servers", {}).get(folder)
@@ -3679,6 +3748,64 @@ def get_server_stats(folder):
         "type": srv.get("type", "Python")
     })
 
+
+@app.route('/api/server/diagnose/<folder>', methods=['POST'])
+def diagnose_server(folder):
+    if "username" not in session:
+        return jsonify({"success": False, "message": "سجّل الدخول أولاً"}), 401
+    srv = db.get("servers", {}).get(folder)
+    if not srv or srv.get("owner") != session["username"]:
+        return jsonify({"success": False, "message": "غير مصرح"}), 403
+    diagnosis = _diagnose_project_failure(srv)
+    return jsonify({"success": True, "diagnosis": diagnosis})
+
+@app.route('/api/server/repair/<folder>', methods=['POST'])
+def repair_server(folder):
+    if "username" not in session:
+        return jsonify({"success": False, "message": "سجّل الدخول أولاً"}), 401
+    srv = db.get("servers", {}).get(folder)
+    if not srv or srv.get("owner") != session["username"]:
+        return jsonify({"success": False, "message": "غير مصرح"}), 403
+    if srv.get("status") in ("Installing", "Building", "Restarting"):
+        return jsonify({"success": False, "message": "المشروع قيد التجهيز حالياً"}), 409
+    diagnosis = _diagnose_project_failure(srv)
+    if not diagnosis.get("repairable"):
+        return jsonify({"success": False, "message": diagnosis.get("suggested_action"), "diagnosis": diagnosis}), 422
+    def worker():
+        current = db.get("servers", {}).get(folder)
+        if not current:
+            return
+        try:
+            stop_server_process(folder, cancel_start=False)
+            current = db.get("servers", {}).get(folder)
+            if not current:
+                return
+            current["status"] = "Installing"
+            save_db(db)
+            log_path = os.path.join(current["path"], "out.log")
+            with open(log_path, "a", encoding="utf-8") as log:
+                log.write(f"\n\n🧠 تشخيص وإصلاح تلقائي: {diagnosis['title']}\n")
+                ok = auto_install_deps(current["path"], current.get("type", "Python"), log)
+                log.write("\n✅ اكتمل فحص الاعتمادات\n" if ok else "\n❌ فشل تجهيز الاعتمادات\n")
+            if ok:
+                current["status"] = "Stopped"
+                current["last_error"] = None
+                save_db(db)
+                start_server_process(folder)
+            else:
+                current["status"] = "Error"
+                current["last_error"] = "تعذر إصلاح الاعتمادات تلقائياً؛ راجع السجل"
+                save_db(db)
+        except Exception as exc:
+            current = db.get("servers", {}).get(folder)
+            if current:
+                current["status"] = "Error"
+                current["last_error"] = str(exc)[:500]
+                save_db(db)
+    threading.Thread(target=worker, daemon=True, name=f"repair-{folder[:24]}").start()
+    return jsonify({"success": True, "message": "بدأ التشخيص والإصلاح الآمن للاعتمادات. راقب السجلات لمعرفة النتيجة.", "diagnosis": diagnosis}), 202
+
+
 # ============== الملفات ==============
 @app.route('/api/files/list/<folder>')
 def list_server_files(folder):
@@ -4106,6 +4233,73 @@ def unzip_file(folder, filename):
         return jsonify({"success": False, "message": "الأرشيف غير صالح أو تالف"}), 400
     except Exception as exc:
         return jsonify({"success": False, "message": str(exc)}), 400
+
+def _delete_project_contents_safely(project_root, owner_root):
+    """Delete every child in one owned project directory without following symlinks or deleting its root."""
+    project_root = os.path.realpath(os.path.abspath(project_root))
+    owner_root = os.path.realpath(os.path.abspath(owner_root))
+    try:
+        if (not project_root or project_root == owner_root or
+                os.path.commonpath([owner_root, project_root]) != owner_root or
+                not os.path.isdir(project_root) or os.path.islink(project_root)):
+            raise ValueError("مسار المشروع غير آمن")
+    except (OSError, ValueError) as exc:
+        raise ValueError("مسار المشروع غير آمن") from exc
+    deleted_files = deleted_dirs = failed = 0
+    for name in os.listdir(project_root):
+        target = os.path.join(project_root, name)
+        try:
+            if os.path.islink(target) or not os.path.isdir(target):
+                os.unlink(target)
+                deleted_files += 1
+            else:
+                shutil.rmtree(target)
+                deleted_dirs += 1
+        except OSError:
+            failed += 1
+    return deleted_files, deleted_dirs, failed
+
+
+@app.route('/api/files/delete-all/<folder>', methods=['POST'])
+def delete_all_project_contents(folder):
+    if "username" not in session:
+        return jsonify({"success": False, "message": "سجّل الدخول أولاً"}), 401
+    srv = db.get("servers", {}).get(folder)
+    if not srv or srv.get("owner") != session["username"]:
+        return jsonify({"success": False, "message": "غير مصرح أو المشروع غير موجود"}), 403
+    owner_root = os.path.realpath(get_user_servers_dir(session["username"]))
+    project_root = str(srv.get("path", ""))
+    # Validate before stopping or deleting anything.
+    try:
+        project_real = os.path.realpath(os.path.abspath(project_root))
+        if (not project_real or project_real == owner_root or
+                os.path.commonpath([owner_root, project_real]) != owner_root or
+                not os.path.isdir(project_real) or os.path.islink(project_root)):
+            raise ValueError("unsafe project root")
+    except (OSError, ValueError):
+        return jsonify({"success": False, "message": "مسار المشروع غير آمن؛ لم يتم حذف أي شيء"}), 400
+    # Stop the process first; keep the project root and platform metadata/database intact.
+    stop_server_process(folder)
+    try:
+        deleted_files, deleted_dirs, failed = _delete_project_contents_safely(project_root, owner_root)
+    except ValueError:
+        return jsonify({"success": False, "message": "مسار المشروع غير آمن؛ لم يتم حذف أي شيء"}), 400
+    srv = db.get("servers", {}).get(folder)
+    if srv:
+        srv["startup_file"] = ""
+        srv["status"] = "Stopped"
+        srv["pid"] = None
+        srv["process_create_time"] = None
+        srv["start_time"] = None
+        srv["last_error"] = None if failed == 0 else f"تعذر حذف {failed} عنصر/عناصر"
+        try:
+            save_db(db)
+        except DatabasePersistenceError as exc:
+            return jsonify({"success": False, "message": f"تم حذف المحتويات، لكن تعذر حفظ حالة المشروع: {exc}",
+                            "deleted_files": deleted_files, "deleted_dirs": deleted_dirs, "failed": failed}), 503
+    return jsonify({"success": failed == 0, "message": (f"تم حذف {deleted_files} ملفاً و{deleted_dirs} مجلداً من داخل المشروع" if failed == 0 else f"تم حذف المحتويات الممكنة، وتعذر حذف {failed} عنصر"),
+                    "deleted_files": deleted_files, "deleted_dirs": deleted_dirs, "failed": failed,
+                    "project_root_preserved": True, "platform_database_preserved": True}), (200 if failed == 0 else 207)
 
 @app.route('/api/files/delete/<folder>', methods=['POST'])
 def delete_files(folder):

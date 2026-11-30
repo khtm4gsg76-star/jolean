@@ -93,6 +93,73 @@
         .filter-btn:hover { background: rgba(255,255,255,0.1); }
         .php-output-box { background: #010409; border-radius: 16px; padding: 16px; border: 1px solid rgba(45,122,255,0.3); white-space: pre-wrap; font-family: monospace; color: #b0f0b0; min-height: 100px; max-height: 400px; overflow-y: auto; direction: ltr; text-align: left; margin-top: 12px; }
         @media (max-width: 768px) { .stats-grid { grid-template-columns: repeat(2, 1fr); gap: 12px; } .form-row { grid-template-columns: 1fr; } .tabs-container { flex-direction: column; } .tab-btn { justify-content: center; } }
+
+        /* Mobile-first admin tables: keep action controls visible without horizontal scrolling. */
+        @media (max-width: 700px) {
+            #usersTab .card, #serversTab .card, #requestsTab .card, #phpTab .card { overflow: visible; }
+            #usersTab .data-table, #serversTab .data-table, #requestsTab .data-table, #phpTab .data-table {
+                display: block; width: 100%; min-width: 0; table-layout: auto; border-collapse: separate;
+            }
+            #usersTab .data-table thead, #serversTab .data-table thead,
+            #requestsTab .data-table thead, #phpTab .data-table thead { display: none; }
+            #usersTab .data-table tbody, #serversTab .data-table tbody,
+            #requestsTab .data-table tbody, #phpTab .data-table tbody { display: block; width: 100%; }
+            #usersTab .data-table tbody tr:not(:has(td[colspan])),
+            #serversTab .data-table tbody tr:not(:has(td[colspan])),
+            #requestsTab .data-table tbody tr:not(:has(td[colspan])),
+            #phpTab .data-table tbody tr:not(:has(td[colspan])) {
+                display: block; width: 100%; margin: 0 0 12px; padding: 10px 12px;
+                border: 1px solid rgba(45,122,255,.24); border-radius: 16px;
+                background: rgba(3,9,24,.58); overflow: visible;
+            }
+            #usersTab .data-table td, #serversTab .data-table td,
+            #requestsTab .data-table td, #phpTab .data-table td {
+                display: flex; align-items: center; justify-content: space-between;
+                flex-wrap: wrap; gap: 8px; width: 100%; min-width: 0;
+                padding: 9px 2px; border-bottom: 1px solid rgba(45,122,255,.10);
+                text-align: right; overflow-wrap: anywhere; white-space: normal;
+            }
+            #usersTab .data-table td:last-child, #serversTab .data-table td:last-child,
+            #requestsTab .data-table td:last-child, #phpTab .data-table td:last-child {
+                justify-content: flex-start; border-bottom: 0; padding-top: 12px;
+            }
+            #usersTab .data-table td:nth-child(1)::before { content: "المستخدم"; }
+            #usersTab .data-table td:nth-child(2)::before { content: "النوع"; }
+            #usersTab .data-table td:nth-child(3)::before { content: "الخطة"; }
+            #usersTab .data-table td:nth-child(4)::before { content: "السيرفرات"; }
+            #usersTab .data-table td:nth-child(5)::before { content: "الصلاحية"; }
+            #usersTab .data-table td:nth-child(6)::before { content: "تاريخ الإنشاء"; }
+            #usersTab .data-table td:nth-child(7)::before { content: "الإجراءات"; }
+            #serversTab .data-table td:nth-child(1)::before { content: "السيرفر"; }
+            #serversTab .data-table td:nth-child(2)::before { content: "المالك"; }
+            #serversTab .data-table td:nth-child(3)::before { content: "النوع"; }
+            #serversTab .data-table td:nth-child(4)::before { content: "الحالة"; }
+            #serversTab .data-table td:nth-child(5)::before { content: "تاريخ الإنشاء"; }
+            #serversTab .data-table td:nth-child(6)::before { content: "الإجراءات"; }
+            #requestsTab .data-table td:nth-child(1)::before { content: "المستخدم"; }
+            #requestsTab .data-table td:nth-child(2)::before { content: "تاريخ الطلب"; }
+            #requestsTab .data-table td:nth-child(3)::before { content: "تيليجرام"; }
+            #requestsTab .data-table td:nth-child(4)::before { content: "الإجراءات"; }
+            #phpTab .data-table td:nth-child(1)::before { content: "الملف"; }
+            #phpTab .data-table td:nth-child(2)::before { content: "الحجم"; }
+            #phpTab .data-table td:nth-child(3)::before { content: "تاريخ التعديل"; }
+            #phpTab .data-table td:nth-child(4)::before { content: "الإجراءات"; }
+            #usersTab .data-table td::before, #serversTab .data-table td::before,
+            #requestsTab .data-table td::before, #phpTab .data-table td::before {
+                color: #9ca3cf; font-size: .72rem; font-weight: 700; flex: 0 0 92px;
+            }
+            #usersTab .data-table td:last-child::before, #serversTab .data-table td:last-child::before,
+            #requestsTab .data-table td:last-child::before, #phpTab .data-table td:last-child::before { flex-basis: 100%; }
+            #usersTab .data-table tr:has(td[colspan]), #serversTab .data-table tr:has(td[colspan]),
+            #requestsTab .data-table tr:has(td[colspan]), #phpTab .data-table tr:has(td[colspan]) { display: block; width: 100%; }
+            #usersTab .data-table tr:has(td[colspan]) td, #serversTab .data-table tr:has(td[colspan]) td,
+            #requestsTab .data-table tr:has(td[colspan]) td, #phpTab .data-table tr:has(td[colspan]) td { display: block; }
+            #usersTab .data-table tr:has(td[colspan]) td::before, #serversTab .data-table tr:has(td[colspan]) td::before,
+            #requestsTab .data-table tr:has(td[colspan]) td::before, #phpTab .data-table tr:has(td[colspan]) td::before { content: none; }
+            .action-btn { min-width: 40px; min-height: 40px; border-radius: 10px; background: rgba(255,94,124,.10); }
+            #serversTab .data-table td:last-child button, #requestsTab .data-table td:last-child button,
+            #phpTab .data-table td:last-child button { min-height: 38px; margin: 3px; }
+        }
     </style>
 </head>
 <body>

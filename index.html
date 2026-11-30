@@ -998,6 +998,8 @@
                 <button class="glow-btn" onclick="showCreateFileModal()" style="background:#2d7aff;"><i class="fas fa-file"></i> ملف جديد</button>
                 <button class="glow-btn" onclick="installPackages()" style="background:#2d7aff;"><i class="fas fa-cube"></i> تثبيت المكتبات</button>
                 <button class="glow-btn" onclick="showCreateFolderModal()" style="background:#2d7aff;"><i class="fas fa-folder-plus"></i> مجلد جديد</button>
+                <button class="glow-btn" onclick="diagnoseAndRepairCurrentServer()" style="background:#6845d9;"><i class="fas fa-stethoscope"></i> تشخيص ذكي وإصلاح</button>
+                <button class="glow-btn" id="deleteAllProjectFilesBtn" type="button" onclick="deleteAllProjectFiles()" style="background:#9f2448;border:1px solid #ff6488;"><i class="fas fa-trash-alt"></i> حذف الكل</button>
             </div>
             <div class="files-list-wrap" id="filesList"></div>
         </div>
@@ -1450,6 +1452,7 @@
                             <button class="action-btn open" data-action="open" data-folder="${s.folder}" ${canOpen ? '' : 'disabled'} title="${escapeHtml(openTitle)}" aria-label="${escapeHtml(openTitle)}"><i class="fas fa-external-link-alt"></i> فتح</button>
                             <button class="action-btn delete" data-action="delete" data-folder="${s.folder}"><i class="fas fa-trash"></i> حذف</button>
                             <button class="action-btn detail" data-action="detail" data-folder="${s.folder}"><i class="fas fa-chevron-left"></i> تفاصيل</button>
+                            <button class="action-btn" data-action="diagnose" data-folder="${s.folder}" style="border-color:#8b6cff;color:#b9a5ff"><i class="fas fa-stethoscope"></i> تشخيص</button>
                         </div>
                     </div>
                 `;
@@ -1468,6 +1471,9 @@
                             openServer({ folder: s.folder, title: s.title, port: s.port, status: s.status, storage_limit: s.storage_limit, ram_limit: s.ram_limit, plan: s.plan, startup_file: s.startup_file, type: s.type });
                         } else if(action === 'open') {
                             openServerLink(folder);
+                        } else if(action === 'diagnose') {
+                            currentServer = {folder:s.folder, title:s.title, type:s.type};
+                            diagnoseAndRepairCurrentServer(false);
                         } else {
                             performAction(folder, action);
                         }
@@ -1483,37 +1489,39 @@
     }
 
     async function openServerLink(folder) {
+        // Open synchronously from the click gesture so mobile browsers do not block the popup.
+        const target = window.open('about:blank', '_blank');
+        if (!target) {
+            showToast('اسمح بالنوافذ المنبثقة لهذا الموقع ثم أعد الضغط على فتح', 'error');
+            return;
+        }
         try {
+            target.document.title = 'جاري تجهيز الرابط…';
             showToast('جاري تجهيز رابط الفتح...');
-            const r = await fetch(`/api/server/open/${encodeURIComponent(folder)}`);
-            const d = await r.json();
-            if (!r.ok || !d.success || !d.url) {
-                throw new Error(d.message || 'تعذر إنشاء رابط الفتح');
-            }
-            window.open(d.url, '_blank', 'noopener,noreferrer');
-            showToast(d.kind === 'telegram' ? 'تم فتح البوت على تيليجرام' : 'تم فتح الموقع', 'success');
+            const d = await apiJson(`/api/server/open/${encodeURIComponent(folder)}`);
+            if (!d.url) throw new Error('لم يُرجع الخادم رابطاً صالحاً');
+            target.location.replace(d.url);
+            showToast(d.kind === 'telegram' ? 'تم فتح رابط البوت' : 'تم فتح الموقع', 'success');
         } catch (e) {
+            try { target.close(); } catch (_) {}
             showToast(e.message || 'تعذر فتح السيرفر', 'error');
         }
     }
 
     async function performAction(folder, action) {
-        if(action === 'delete') { if(!confirm('حذف الخادم نهائياً؟')) return; }
+        if (!folder || !['start','restart','stop','delete'].includes(action)) {
+            showToast('طلب غير صالح؛ حدّث الصفحة وحاول مجدداً', 'error');
+            return;
+        }
+        if (action === 'delete' && !window.confirm('حذف الخادم نهائياً؟ لا يمكن التراجع عن حذف سجل الخادم.')) return;
         showToast(`جاري ${action}...`);
         try {
-            const r = await fetch(`/api/server/action/${encodeURIComponent(folder)}/${encodeURIComponent(action)}`, { method:'POST' });
-            const d = await r.json();
-            if(d.success) { 
-                showToast(d.message, 'success'); 
-                if(action !== 'delete') loadServers(); 
-                else { 
-                    showToast('🗑️ تم حذف السيرفر', 'success');
-                    loadServers(); 
-                }
-            } else {
-                showToast(d.message || 'فشل', 'error');
-            }
-        } catch(e) { showToast('خطأ', 'error'); }
+            const d = await apiJson(`/api/server/action/${encodeURIComponent(folder)}/${encodeURIComponent(action)}`, { method:'POST' });
+            showToast(d.message || (action === 'delete' ? 'تم حذف السيرفر' : 'تم تنفيذ العملية'), 'success');
+            await loadServers();
+        } catch (e) {
+            showToast(e.message || `فشل تنفيذ ${action}`, 'error');
+        }
     }
 
     function openServer(s) {
@@ -1545,9 +1553,7 @@
     async function fetchStats() {
         if(!currentServer) return;
         try {
-            const r = await fetch(`/api/server/stats/${currentServer.folder}`);
-            const d = await r.json();
-            if(!d.success) return;
+            const d = await apiJson(`/api/server/stats/${encodeURIComponent(currentServer.folder)}`);
             document.getElementById('consoleOut').innerHTML = (d.logs || 'لا توجد مخرجات').split('\n').map(l => `<div>${escapeHtml(l)}</div>`).join('');
             document.getElementById('consoleOut').scrollTop = document.getElementById('consoleOut').scrollHeight;
             const ramLimit = currentServer.ram_limit || 256;
@@ -1558,36 +1564,32 @@
             document.getElementById('cpuStat').innerText = `${cpuPercent.toFixed(1)}%`;
             document.getElementById('cpuProgress').style.width = `${cpuPercent}%`;
             document.getElementById('uptimeStat').innerText = d.uptime || '0';
-        } catch(e) {}
+        } catch(e) {
+            // Polling is frequent; keep the console quiet and expose the failure only for real UI actions.
+            console.debug('تعذر تحديث إحصائيات المشروع:', e?.message || e);
+        }
     }
 
     async function serverAction(act) {
+        if (!currentServer?.folder) return showToast('افتح مشروعاً أولاً', 'error');
         if(act === 'delete') { confirmDelete(); return; }
+        if (!['start','restart','stop'].includes(act)) return showToast('إجراء غير معروف', 'error');
         showToast(`جاري ${act}...`);
         try {
-            const r = await fetch(`/api/server/action/${encodeURIComponent(currentServer.folder)}/${encodeURIComponent(act)}`, { method:'POST' });
-            const d = await r.json();
-            if(d.success) { 
-                showToast(d.message, 'success'); 
-                if(act !== 'stop') setTimeout(fetchStats,1000); 
-                loadServers(); 
-            } else {
-                showToast(d.message || 'فشل', 'error');
-            }
-        } catch(e) { showToast('خطأ', 'error'); }
+            const d = await apiJson(`/api/server/action/${encodeURIComponent(currentServer.folder)}/${encodeURIComponent(act)}`, { method:'POST' });
+            showToast(d.message || 'تم تنفيذ العملية', 'success');
+            if(act !== 'stop') setTimeout(fetchStats,1000);
+            await loadServers();
+        } catch(e) { showToast(e.message || 'تعذر تنفيذ العملية', 'error'); }
     }
 
     function confirmDelete() {
-        showConfirm('⚠️ حذف الخادم نهائياً؟ لا يمكن التراجع', async () => {
-            const r = await fetch(`/api/server/action/${encodeURIComponent(currentServer.folder)}/delete`, { method:'POST' });
-            const d = await r.json();
-            if(d.success) { 
-                showToast('🗑️ تم الحذف', 'success'); 
-                if(polling) clearInterval(polling); 
-                goHome(); 
-            } else {
-                showToast(d.message || 'فشل', 'error');
-            }
+        if (!currentServer?.folder) return showToast('افتح مشروعاً أولاً', 'error');
+        showConfirm('⚠️ حذف الخادم نهائياً؟ لا يمكن التراجع عن حذف المشروع وملفاته', async () => {
+            const d = await apiJson(`/api/server/action/${encodeURIComponent(currentServer.folder)}/delete`, { method:'POST' });
+            showToast(d.message || 'تم حذف السيرفر', 'success');
+            if(polling) clearInterval(polling);
+            goHome();
         });
     }
 
@@ -1605,9 +1607,8 @@
         const list = document.getElementById('filesList');
         list.innerHTML = '<div style="padding:30px;text-align:center;color:#9ca3cf;">جاري تحميل الملفات...</div>';
         try {
-            const r = await fetch(`/api/files/list/${encodeURIComponent(currentServer.folder)}`);
-            if(!r.ok) throw new Error('files');
-            const files = await r.json();
+            const files = await apiJson(`/api/files/list/${encodeURIComponent(currentServer.folder)}`);
+            if (!Array.isArray(files)) throw new Error('استجابة قائمة الملفات غير صحيحة من الخادم');
             if(!files.length) {
                 list.innerHTML = '<div style="padding:36px;text-align:center;color:#9ca3cf;border:1px dashed rgba(75,126,255,.2);border-radius:18px;">📁 لا توجد ملفات داخل هذا السيرفر</div>';
                 return;
@@ -1634,7 +1635,9 @@
                 </div>`;
             }).join('');
         } catch(e) {
-            list.innerHTML = '<div style="padding:30px;text-align:center;color:#ff8799;">تعذر تحميل الملفات. أعد فتح قسم الملفات.</div>';
+            const message = e?.message || 'تعذر تحميل الملفات';
+            list.innerHTML = `<div style="padding:30px;text-align:center;color:#ff8799;">${escapeHtml(message)}<br><button type="button" class="glow-btn" id="retryFilesBtn" style="margin-top:12px">إعادة المحاولة</button></div>`;
+            document.getElementById('retryFilesBtn')?.addEventListener('click', loadFiles, { once: true });
         }
     }
 
@@ -1654,7 +1657,7 @@
             try {
                 if (action === 'edit') await editFile(name);
                 else if (action === 'replace') await replaceFile(name);
-                else if (action === 'download') downloadFile(name);
+                else if (action === 'download') await downloadFile(name);
                 else if (action === 'rename') openRenameModal(name);
                 else if (action === 'unzip') await unzipFile(name);
                 else if (action === 'delete') await deleteFile(name);
@@ -1697,13 +1700,27 @@
         } catch (e) { showToast(e.message || 'فشل حفظ الملف', 'error'); }
     }
 
-    function downloadFile(name) {
-        if (!currentServer) return;
-        const url = `/api/files/download/${encodeURIComponent(currentServer.folder)}/${encodeURIComponent(name)}`;
-        const a = document.createElement('a');
-        a.href = url; a.download = name.split('/').pop(); a.rel = 'noopener';
-        document.body.appendChild(a); a.click(); a.remove();
-        showToast('بدأ تنزيل الملف', 'success');
+    async function downloadFile(name) {
+        if (!currentServer) return showToast('افتح السيرفر أولاً', 'error');
+        try {
+            const url = `/api/files/download/${encodeURIComponent(currentServer.folder)}/${encodeURIComponent(name)}`;
+            const response = await fetch(url, { credentials: 'same-origin', cache: 'no-store' });
+            if (!response.ok) {
+                let message = `فشل تنزيل الملف (${response.status})`;
+                try { const data = await response.clone().json(); message = data.message || message; } catch (_) {}
+                throw new Error(message);
+            }
+            const blob = await response.blob();
+            if (!blob.size) throw new Error('الملف فارغ أو لم يُرجع الخادم محتوى');
+            const objectUrl = URL.createObjectURL(blob);
+            const a = document.createElement('a');
+            a.href = objectUrl; a.download = String(name).split('/').pop() || 'download'; a.rel = 'noopener';
+            document.body.appendChild(a); a.click(); a.remove();
+            setTimeout(() => URL.revokeObjectURL(objectUrl), 30000);
+            showToast('بدأ تنزيل الملف', 'success');
+        } catch (e) {
+            showToast(e?.message || 'تعذر تنزيل الملف', 'error');
+        }
     }
 
     async function replaceFile(name) {
@@ -1711,7 +1728,13 @@
         const input = document.createElement('input');
         input.type = 'file'; input.accept = '*/*'; input.style.display = 'none';
         document.body.appendChild(input);
-        const picked = new Promise(resolve => { input.onchange = () => resolve(input.files?.[0] || null); });
+        const picked = new Promise(resolve => {
+            let settled = false;
+            const finish = value => { if (settled) return; settled = true; resolve(value); };
+            input.addEventListener('change', () => finish(input.files?.[0] || null), { once: true });
+            // Modern mobile browsers fire `cancel`; handle it so the hidden picker is not left pending.
+            input.addEventListener('cancel', () => finish(null), { once: true });
+        });
         input.click();
         const file = await picked;
         input.remove();
@@ -1787,6 +1810,53 @@
             showToast(d.message || 'تم فك الضغط', 'success');
             await loadFiles();
         } catch(e) { showToast(e.message || 'فشل فك الضغط', 'error'); }
+    }
+
+    async function diagnoseAndRepairCurrentServer(autoRepair = true) {
+        if (!currentServer?.folder) return showToast('اختر مشروعاً أولاً', 'error');
+        try {
+            showToast('🧠 يجري تحليل سجلات التشغيل وتحديد السبب الحقيقي...', 'info');
+            const r = await fetch(`/api/server/diagnose/${encodeURIComponent(currentServer.folder)}`, {method:'POST'});
+            const d = await r.json();
+            if (!r.ok || !d.success) throw new Error(d.message || 'تعذر تشخيص المشروع');
+            const x = d.diagnosis || {};
+            const summary = `${x.title || 'نتيجة التشخيص'}\n\n${x.details || ''}\n\nالإجراء المقترح: ${x.suggested_action || 'راجع السجلات'}`;
+            if (autoRepair && x.repairable) {
+                if (!window.confirm(`${summary}\n\nهل تريد تنفيذ الإصلاح الآمن للاعتمادات ثم إعادة التشغيل؟`)) return;
+                const rr = await fetch(`/api/server/repair/${encodeURIComponent(currentServer.folder)}`, {method:'POST'});
+                const rd = await rr.json();
+                if (!rr.ok || !rd.success) throw new Error(rd.message || 'تعذر بدء الإصلاح');
+                showToast(rd.message || 'بدأ الإصلاح التلقائي', 'success');
+                setTimeout(fetchStats, 1200);
+            } else {
+                window.alert(summary + (x.logs ? `\n\n--- آخر السجلات ---\n${x.logs.slice(-7000)}` : ''));
+            }
+        } catch (e) { showToast(e.message || 'فشل التشخيص', 'error'); }
+    }
+
+    let deletingAllProjectFiles = false;
+    async function deleteAllProjectFiles() {
+        if (!currentServer?.folder) return showToast('اختر مشروعاً أولاً', 'error');
+        if (deletingAllProjectFiles) return showToast('عملية حذف المحتويات جارية بالفعل', 'info');
+        const first = window.confirm('تحذير نهائي: سيتم حذف جميع الملفات والمجلدات داخل هذا المشروع، بما فيها .venv وnode_modules والسجلات. لن يُحذف حسابك أو قاعدة بيانات المنصة أو سجل السيرفر أو مجلد المشروع نفسه. هل تريد المتابعة؟');
+        if (!first) return;
+        const second = window.prompt('للتأكيد اكتب بالضبط: DELETE ALL');
+        if (second !== 'DELETE ALL') return showToast('تم إلغاء الحذف؛ لم يتم حذف أي شيء', 'info');
+        const button = document.getElementById('deleteAllProjectFilesBtn');
+        deletingAllProjectFiles = true;
+        if (button) { button.disabled = true; button.dataset.originalText = button.textContent; button.textContent = 'جارٍ الحذف…'; }
+        try {
+            showToast('جارٍ حذف محتويات المشروع...', 'info');
+            const d = await apiJson(`/api/files/delete-all/${encodeURIComponent(currentServer.folder)}`, {method:'POST'});
+            showToast(`تم حذف ${d.deleted_files} ملف و${d.deleted_dirs} مجلد. بقي مجلد المشروع وقاعدة المنصة كما هما.`, 'success');
+            await loadFiles();
+            await fetchStats();
+            await loadServers();
+        } catch (e) { showToast(e.message || 'فشل حذف المحتويات', 'error'); }
+        finally {
+            deletingAllProjectFiles = false;
+            if (button) { button.disabled = false; button.innerHTML = '<i class="fas fa-trash-alt"></i> حذف الكل'; }
+        }
     }
 
     async function installPackages() {
